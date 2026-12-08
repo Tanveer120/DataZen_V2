@@ -1,0 +1,12 @@
+node_modules/
+dist/
+release/
+logs/
+.env
+.env.local
+*.log
+*.xlsx
+cred.txt
+public/css/app.css
+public/js/htmx.min.js
+public/js/alpine.min.js

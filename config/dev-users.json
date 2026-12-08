@@ -1,0 +1,81 @@
+{
+  "users": [
+    {
+      "username": "sysadmin",
+      "password": "DevAdmin!123",
+      "displayName": "Dev System Admin",
+      "email": "sysadmin@dev.local",
+      "department": "Platform Engineering",
+      "title": "System Administrator",
+      "objectGuid": "10000000-0000-0000-0000-000000000001",
+      "objectSid": "S-1-5-21-999999-1001",
+      "roles": ["SYS_ADMIN"]
+    },
+    {
+      "username": "reportadmin",
+      "password": "DevReport!123",
+      "displayName": "Dev Report Admin",
+      "email": "reportadmin@dev.local",
+      "department": "BI & Analytics",
+      "title": "Report Administrator",
+      "objectGuid": "10000000-0000-0000-0000-000000000002",
+      "objectSid": "S-1-5-21-999999-1002",
+      "roles": ["REPORT_ADMIN"]
+    },
+    {
+      "username": "analyst",
+      "password": "DevUser!123",
+      "displayName": "Dev Standard User",
+      "email": "analyst@dev.local",
+      "department": "Finance",
+      "title": "Business Analyst",
+      "objectGuid": "10000000-0000-0000-0000-000000000003",
+      "objectSid": "S-1-5-21-999999-1003",
+      "roles": ["USER"]
+    },
+    {
+      "username": "auditor",
+      "password": "DevAudit!123",
+      "displayName": "Dev Auditor",
+      "email": "auditor@dev.local",
+      "department": "Compliance",
+      "title": "Internal Auditor",
+      "objectGuid": "10000000-0000-0000-0000-000000000004",
+      "objectSid": "S-1-5-21-999999-1004",
+      "roles": ["AUDITOR"]
+    },
+    {
+      "username": "sysadmin_dev",
+      "password": "Dz!0DXJf26I9aA@",
+      "displayName": "Dev System Admin",
+      "email": "sysadmin_dev@dev.local",
+      "department": "Platform Engineering",
+      "title": "System Administrator",
+      "objectGuid": "10000000-0000-0000-0000-000000000005",
+      "objectSid": "S-1-5-21-999999-1005",
+      "roles": ["SYS_ADMIN"]
+    },
+    {
+      "username": "reportadmin_dev",
+      "password": "Dz!Z243SrgT9aA@",
+      "displayName": "Dev Report Admin",
+      "email": "reportadmin_dev@dev.local",
+      "department": "BI & Analytics",
+      "title": "Report Administrator",
+      "objectGuid": "10000000-0000-0000-0000-000000000006",
+      "objectSid": "S-1-5-21-999999-1006",
+      "roles": ["REPORT_ADMIN"]
+    },
+    {
+      "username": "user_dev",
+      "password": "Dz!6aQyEr0L9aA@",
+      "displayName": "Dev Standard User",
+      "email": "user_dev@dev.local",
+      "department": "Operations",
+      "title": "Standard User",
+      "objectGuid": "10000000-0000-0000-0000-000000000007",
+      "objectSid": "S-1-5-21-999999-1007",
+      "roles": ["USER"]
+    }
+  ]
+}
