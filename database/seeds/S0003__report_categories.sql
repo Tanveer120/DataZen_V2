@@ -1,0 +1,9 @@
+-- S0003__report_categories.sql
+MERGE INTO DZ_REPORT_CATEGORIES c USING (
+  SELECT 'GENERAL'    AS CODE, 'General'    AS NAME, 1 AS ORD FROM DUAL UNION ALL
+  SELECT 'OPERATIONS',         'Operations',         2        FROM DUAL UNION ALL
+  SELECT 'FINANCE',            'Finance',            3        FROM DUAL UNION ALL
+  SELECT 'COMPLIANCE',         'Compliance',         4        FROM DUAL
+) src ON (c.CATEGORY_CODE = src.CODE)
+WHEN NOT MATCHED THEN INSERT (CATEGORY_ID, CATEGORY_CODE, CATEGORY_NAME, DISPLAY_ORDER)
+  VALUES (SYS_GUID(), src.CODE, src.NAME, src.ORD);
