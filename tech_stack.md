@@ -8,7 +8,7 @@ DataZen v2 is a zero-React, server-rendered enterprise Oracle reporting platform
 
 | Tool / Package | Version | Description | Used For (Features) |
 |---|---|---|---|
-| **Node.js** | `>= 22.x` | JavaScript/TypeScript server runtime | Hosts the DataZen HTTP server (`dist/src/server.js`), CLI migration runner, retention scripts, and healthcheck |
+| **Node.js** | `>= 26.x LTS` | JavaScript/TypeScript server runtime | Hosts the DataZen HTTP server (`dist/src/server.js`), CLI migration runner, retention scripts, and healthcheck |
 | **TypeScript** | `^5.7.3` | Statically typed superset of JavaScript | End-to-end type safety across server routes, domain compilers, repositories, views, and tests (`tsc`) |
 | **Express** | `^5.1.0` | Minimalist web application framework | Page routing, REST/JSON APIs, static asset serving, middleware pipeline, and global error handling |
 | **dotenv** | `^16.5.0` | Environment variable loader | Loads `.env` configuration in development, migrations, and standalone scripts |
@@ -22,7 +22,7 @@ DataZen v2 is a zero-React, server-rendered enterprise Oracle reporting platform
 |---|---|---|---|
 | **Oracle Database** | `19c / 21c / XE` | Enterprise RDBMS | Stores all DataZen metadata (`DZ_*` tables), Global Temporary Tables (`DZ_TMP_*`), immutability triggers, and serves business report queries |
 | **node-oracledb** | `^6.8.0` | Official Oracle Database driver for Node.js | Connection pooling (`thin` or `thick` mode), read-only query execution, bind-parameterized SQL, streaming exports, schema introspection, and migrations |
-| **Custom SQL Migrator** (`tsx`) | `database/migrate.ts` | Checksum-verified SQL migration & seed runner | Applies `V0001`–`V0015` DDL migrations and `S0001`/`S0003` seeds with SHA-256 verification and `DZ_SCHEMA_MIGRATIONS` locking |
+| **Custom SQL Migrator** (`tsx` / `dist`) | `database/migrate.ts` | Checksum-verified SQL migration & seed runner | Applies `V0001`–`V0021` DDL migrations and `S0001`/`S0003` seeds with SHA-256 verification and `DZ_SCHEMA_MIGRATIONS` locking |
 
 ---
 
@@ -70,9 +70,9 @@ DataZen v2 is a zero-React, server-rendered enterprise Oracle reporting platform
 | **Pino** | `^9.6.0` | High-performance structured JSON logger | Application, database, auth, and audit error logging |
 | **pino-http** | `^10.4.0` | Express HTTP request logger | Per-request structured logging correlated with `requestId` (`x-request-id`) |
 | **pino-roll** | `^3.1.0` | Log file rotation transport | Daily/size-based log rotation in `LOG_DIR` (`C:\DataZen\logs`) |
-| **PM2** | External (`ecosystem.config.cjs`) | Node.js process manager | Runs DataZen in production with auto-restart, memory limits (`1500M`), `UV_THREADPOOL_SIZE=32`, and `--max-http-header-size=2097152` |
+| **PM2** | External (`ecosystem.config.cjs`) | Node.js process manager | Runs DataZen in production with auto-restart, memory limits (`2200M` / `--max-old-space-size=1536`), `UV_THREADPOOL_SIZE=32`, and `--max-http-header-size=131072` |
 | **Nginx** | External (`nginx-intranet.conf`) | Reverse proxy & TLS terminator | HTTPS termination (TLS 1.2/1.3), `proxy_buffering off` for streaming exports/SSE, and intranet routing |
-| **Windows Task Scheduler** | OS Built-in | Scheduled job runner | Runs periodic health checks (`deploy/healthcheck.ts`) and nightly retention cleanup (`scripts/retention.ts`) |
+| **Windows Task Scheduler** | OS Built-in | Scheduled job runner | Runs periodic health checks (`dist/deploy/healthcheck.js`) and nightly retention cleanup (`dist/scripts/retention.js`) |
 
 ---
 
@@ -83,5 +83,5 @@ DataZen v2 is a zero-React, server-rendered enterprise Oracle reporting platform
 | **esbuild** | `^0.25.0` | Ultra-fast JS/TS bundler | Bundles and minifies browser scripts (`sql-editor.ts`, `visual-builder.ts`, `notifications.ts`) into `public/js/` |
 | **tsx** | `^4.19.4` | TypeScript execution engine | Runs dev server (`tsx watch`), database migrations (`migrate.ts`), AD bootstrap (`bootstrap-ad-group.ts`), retention, and load-test scripts |
 | **concurrently** | `^9.1.2` | Multi-command runner | Runs `tsx watch` and Tailwind CSS `--watch` simultaneously during `npm run dev` |
-| **Vitest** | `^3.2.1` | Unit & integration test runner | Runs the 28-file test suite covering compiler, SQL mode, RBAC, AD auth, exports, templates, and security |
+| **Vitest** | `^3.2.1` | Unit & integration test runner | Runs the 37-file test suite (166 tests) covering compiler, SQL mode, RBAC, AD auth, exports, templates, and security |
 | **ESLint** (`eslint`, `typescript-eslint`, `eslint-plugin-boundaries`) | `^9.21.0` / `^8.26.0` / `^5.0.1` | Linter & architectural boundary enforcer | Enforces TypeScript code quality and strict layer boundaries across `src/` and `tests/` (`npm run lint`) |

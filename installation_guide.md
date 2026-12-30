@@ -1,84 +1,83 @@
-# DataZen Installation Guide
+# DataZen v2 Installation Guide (Local Development)
 
-This guide provides step-by-step instructions to set up and run the DataZen project on a completely new system.
+This guide covers quick local setup for **DataZen v2** on a new workstation.
+
+> For production deployment, Active Directory (LDAPS), TLS termination, hardening, and consolidated Oracle SQL DDL, see [setup_guide.md](setup_guide.md) and [deployment_steps.txt](deployment_steps.txt).
 
 ## 1. Prerequisites
-Ensure you have the following installed on your system:
-- **Node.js**: Version 18.x or higher.
-- **npm**: Comes with Node.js.
-- **Oracle Database**: Oracle Database XE (Express Edition) or a standard enterprise instance.
-- **Git**: (Optional) For cloning the repository.
+- **Node.js**: **26.x LTS** (`>=26.0.0`, e.g., `v26.15.1`)
+- **npm**: Comes with Node.js (`npm 11.x`)
+- **Oracle Database**: Oracle Database 19c / 21c / XE (e.g., `XEPDB1` or `ORCLPDB1`)
+- **Git**: For cloning the repository
 
-## 2. Setting Up Oracle Database Credentials
-DataZen requires its own schema/user in your Oracle Database. You will need a DBA account (e.g., `SYS` or `SYSTEM`) to create this.
+## 2. Create Oracle Database Users
+Connect to your target PDB as `SYSDBA` (using SQL*Plus, SQLcl, or SQL Developer):
 
-1. Connect to your Oracle database using SQL*Plus or a tool like SQL Developer:
-   ```sql
-   sqlplus sys as sysdba
-   ```
-2. Create the application user (schema) and grant the necessary privileges. Run the following commands:
-   ```sql
-   -- Create a new user named RPTAPP (you can change the password 'change_me' to a secure one)
-   CREATE USER RPTAPP IDENTIFIED BY change_me DEFAULT TABLESPACE USERS TEMPORARY TABLESPACE TEMP;
-
-   -- Grant necessary permissions
-   GRANT CONNECT, RESOURCE, CREATE VIEW, CREATE SYNONYM TO RPTAPP;
-   
-   -- Grant quota on the default tablespace
-   ALTER USER RPTAPP QUOTA UNLIMITED ON USERS;
-   ```
-3. Your database credentials are now:
-   - **User:** `RPTAPP`
-   - **Password:** `change_me` (or whatever you set)
-
-## 3. Environment Configuration
-The application requires environment variables to connect to your newly created database.
-
-1. In the root directory of the project, copy the example environment file:
-   ```bash
-   cp .env.example .env
-   ```
-   *(On Windows, you can use `copy .env.example .env`)*
-
-2. Open the `.env` file in a text editor and update the Oracle Database configuration section with your credentials:
-   ```env
-   ORACLE_HOST=localhost
-   ORACLE_PORT=1521
-   ORACLE_SERVICE=XEPDB1   # Update this to your database service name (e.g., ORCL or XEPDB1)
-   ORACLE_USER=RPTAPP
-   ORACLE_PASSWORD=change_me
-   ```
-
-3. Ensure you generate a secure random string for `JWT_SECRET` and `DOWNLOAD_TOKEN_SECRET` in the `.env` file.
-
-## 4. Installing Dependencies
-Install the required Node.js packages for all workspaces (API, Web, Shared):
-```bash
-npm install
+```sql
+sqlplus sys/<sys_password>@<oracle_host>:1521/<pdb_service> as sysdba
 ```
 
-## 5. Initializing the Database
-DataZen uses an automated migration script to create the necessary tables, views, and seed data.
+Create the dedicated application metadata schema (`DZAPP`):
 
-1. Run the database migration script to apply all mandatory schemas and seed data:
-   ```bash
-   npm run migrate
-   ```
-   *Note: This will execute the SQL scripts found in the `database/migrations` and `database/seeds` directories.*
+```sql
+CREATE USER DZAPP IDENTIFIED BY "<STRONG_ORACLE_PASSWORD>"
+  DEFAULT TABLESPACE USERS
+  TEMPORARY TABLESPACE TEMP
+  QUOTA UNLIMITED ON USERS;
 
-2. Bootstrap the default System Administrator account:
-   ```bash
-   npm run bootstrap:admin
-   ```
-   *This creates a default user (`admin`) with the password (`Admin@12345678`) so you can log in to the web interface. You can override these using `ADMIN_USERNAME` and `ADMIN_PASSWORD` in your `.env`.*
-
-## 6. Running the Application
-Start the development server which spins up both the frontend and the backend API concurrently:
-```bash
-npm run dev
+GRANT CREATE SESSION, CREATE TABLE, CREATE VIEW, CREATE SEQUENCE,
+      CREATE TRIGGER, CREATE PROCEDURE, CREATE SYNONYM TO DZAPP;
+GRANT EXECUTE ON SYS.DBMS_LOCK TO DZAPP; -- Recommended for migrate.js advisory lock
 ```
 
-- The **Frontend (Web App)** will be available at: [http://localhost:5173](http://localhost:5173)
-- The **Backend (API)** will run on: `http://localhost:8180`
+Grant `SELECT` only on the specific business views/tables you want DataZen to expose (never grant `SELECT ANY TABLE` or DML on business schemas). For production, also create a separate least-privilege `DZ_RPT_READER` user as documented in [setup_guide.md](setup_guide.md#23-create-the-sandboxed-report-reader-dz_rpt_reader--recommended).
 
-You can now navigate to `http://localhost:5173` in your browser and log in with the administrator credentials created in step 5!
+## 3. Configure `.env`
+Copy `.env.example` to `.env`:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Generate two **distinct** 64-character hex secrets for `SESSION_SECRET` and `DOWNLOAD_TOKEN_SECRET`:
+
+```powershell
+$rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+$b1 = New-Object byte[] 32; $rng.GetBytes($b1); -join ($b1 | ForEach-Object { "{0:x2}" -f $_ })
+$b2 = New-Object byte[] 32; $rng.GetBytes($b2); -join ($b2 | ForEach-Object { "{0:x2}" -f $_ })
+```
+
+Update `.env` with your Oracle connection details (`ORACLE_HOST`, `ORACLE_PORT`, `ORACLE_SERVICE`, `ORACLE_USER=DZAPP`, `ORACLE_PASSWORD`) and generated secrets.
+
+For local loopback-only development without AD, set `DEV_LOCAL_AUTH=true` (with `NODE_ENV=development`, `HOST=127.0.0.1`, `LDAP_ENABLED=false`, and HTTP `APP_BASE_URL`), copy `config/dev-users.example.json` to `config/dev-users.json`, and replace `<generate with: ...>` with your own `crypto.scryptSync` hash. Never commit `.env` or `config/dev-users.json`.
+
+## 4. Install Dependencies & Run Migrations
+```powershell
+npm ci
+npm run migrate:status
+npm run migrate
+```
+
+This applies `V0001`–`V0021` and idempotent seeds (`S0001`, `S0003`). If you configured `DZ_RPT_READER`, grant `SELECT, INSERT, DELETE` and synonyms on `DZAPP.DZ_TMP_TEXT`, `DZAPP.DZ_TMP_NUMBER`, and `DZAPP.DZ_TMP_DATE` after migrating.
+
+For production AD authentication, build first (`npm run build`) and bootstrap your initial `SYS_ADMIN` AD group mapping instead of local dev auth:
+
+```powershell
+npm run build
+$env:AD_GROUP_SID = "S-1-5-21-XXXXXXXXXX-XXXXXXXXXX-XXXXXXXXXX-XXXX"
+$env:AD_GROUP_NAME = "DataZen-SysAdmins"
+node --env-file=.env dist\scripts\bootstrap-ad-group.js
+```
+
+## 5. Run the Application
+- **Development mode** (auto-reloads server & Tailwind CSS):
+  ```powershell
+  npm run dev
+  ```
+- **Production-like local build:**
+  ```powershell
+  npm run build
+  node --max-http-header-size=131072 --env-file=.env dist\src\server.js
+  ```
+
+Open [http://127.0.0.1:3000/login](http://127.0.0.1:3000/login). Health endpoints are available at `/api/health` and `/api/ready`.

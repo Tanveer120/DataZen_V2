@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "description": "DataZen v2 - Zero-React Oracle Reporting Platform (Express + @kitajs/html + HTMX + Alpine.js + AD LDAPS)",
+  "engines": {
+    "node": ">=26.0.0"
+  },
   "scripts": {
     "dev": "concurrently \"tsx watch src/server.ts\" \"tailwindcss -i src/web/styles/app.css -o public/css/app.css --watch\"",
     "build:css": "tailwindcss -i src/web/styles/app.css -o public/css/app.css --minify",
@@ -54,7 +57,7 @@
     "@types/cors": "^2.8.17",
     "@types/express": "^5.0.2",
     "@types/jsonwebtoken": "^9.0.9",
-    "@types/node": "^22.15.3",
+    "@types/node": "^26.6.12",
     "@types/oracledb": "^26.0.1",
     "concurrently": "^9.1.2",
     "esbuild": "^0.25.0",

@@ -6,7 +6,7 @@ From Beginner Setup to Advanced Hardening, Operations & Troubleshooting
 
 Target Audience : IT Admins, DBAs, System Engineers deploying DataZen v2 on an
                   on-premises Windows Server inside an office LAN / VPN network.
-Application     : DataZen v2 (Node.js 22 + Express 5 + Oracle Thin Mode +
+Application     : DataZen v2 (Node.js 26 LTS + Express 5 + Oracle Thin Mode +
                   @kitajs/html + HTMX + Active Directory LDAPS)
 Database Schema : DZAPP (metadata owner) + DZ_RPT_READER (read-only report user)
 Total DB Objects: 27 regular tables + 3 Global Temporary Tables (GTTs) +
@@ -22,7 +22,7 @@ TABLE OF CONTENTS
 ================================================================================
   PART 1  : Architecture Overview & Prerequisites (Office LAN / VPN)
   PART 2  : Prepare Windows Server, Folders, Service Account & Firewall
-  PART 3  : Install Node.js 22, Oracle Client Tools & Reverse Proxy (Nginx)
+  PART 3  : Install Node.js 26 LTS, Oracle Client Tools & Reverse Proxy (Nginx)
   PART 4  : Oracle Database Setup - Schemas, Users, Grants & ALL SQL Queries
             4.1  Create Tablespaces / PDB Check
             4.2  Create DZAPP (Metadata Schema Owner) & Privileges
@@ -109,7 +109,7 @@ Minimum Server Sizing (for 50-150 office users, 3 concurrent large exports):
 
 Required Software & Access Before Starting:
   - Local Administrator access on the Windows Server
-  - Node.js 22.x LTS (64-bit)
+  - Node.js 26.x LTS (64-bit, >=26.0.0, e.g., v26.15.1)
   - Oracle Database 19c / 21c / 23ai / XE running and reachable (with SYSDBA
     access for initial schema creation)
   - SQL*Plus or SQLcl (or Oracle SQL Developer) for running DBA SQL
@@ -203,16 +203,16 @@ Step 2.4 - Configure Windows Defender Firewall
 
 
 ================================================================================
-PART 3 : INSTALL NODE.JS 22, ORACLE TOOLS & NGINX
+PART 3 : INSTALL NODE.JS 26 LTS, ORACLE TOOLS & NGINX
 ================================================================================
 
-Step 3.1 - Install Node.js 22.x LTS
-  Download the Windows x64 MSI from https://nodejs.org (v22.x LTS) and install
-  to default path (C:\Program Files\nodejs\).
+Step 3.1 - Install Node.js 26.x LTS
+  Download the Windows x64 MSI from https://nodejs.org (v26.x LTS, e.g.,
+  v26.15.1) and install to default path (C:\Program Files\nodejs\).
   Verify in a NEW PowerShell window:
     node -v
     npm -v
-  Expected: v22.x.x or newer.
+  Expected: v26.x.x or newer (npm 11.x).
 
   Optional check: verify "C:\Program Files\nodejs" is in Machine PATH so the
   service account and Task Scheduler jobs can find node.exe.

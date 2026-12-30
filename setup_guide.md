@@ -10,7 +10,7 @@ This guide provides step-by-step instructions to deploy **DataZen v2** in a prod
 
 Ensure the following are available before starting:
 
-- **Runtime:** Node.js **22.x** or higher and `npm`
+- **Runtime:** Node.js **26.x LTS** (`>=26.0.0`) and `npm`
 - **Database:** Oracle Database **19c / 21c / XE** (Pluggable Database service, e.g., `ORCLPDB1` or `XEPDB1`) with DBA access (`SYS` / `SYSTEM`) for initial schema creation
 - **Directory:** Active Directory Domain Controllers reachable over **LDAPS (TCP 636)** from the DataZen server, plus the corporate Root/Issuing CA certificate in PEM format
 - **Reverse Proxy:** Nginx (recommended, see [deploy/nginx-intranet.conf](deploy/nginx-intranet.conf)) or IIS ARR for HTTPS termination on port `443`
