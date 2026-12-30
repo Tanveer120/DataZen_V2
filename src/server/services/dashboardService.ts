@@ -3,6 +3,8 @@ import { newUuidRaw, rawToUuid, uuidToRaw } from "../db/raw.js";
 import { formatDateTime } from "../domain/dates/dateFormat.js";
 import { notFoundError, validationError } from "../domain/errors/AppError.js";
 import type { ChartViewMode } from "../domain/charts/svgChart.js";
+import * as reportRepo from "../repositories/reportRepo.js";
+import { authorizeReportAccess, getUserEffectiveRoleIds } from "./reportLifecycleService.js";
 
 export interface DashboardSummary {
   dashboardId: string;
@@ -76,7 +78,7 @@ export async function createDashboard(
   await conn.execute(
     `INSERT INTO DZ_DASHBOARDS (DASHBOARD_ID, TITLE, DESCRIPTION, OWNER_USER_ID, IS_SHARED)
      VALUES (:1, :2, :3, :4, :5)`,
-    [raw, title, input.description?.trim() || null, uuidToRaw(input.userId), input.isShared === false ? "N" : "Y"]
+    [raw, title, input.description?.trim() || null, uuidToRaw(input.userId), input.isShared === true ? "Y" : "N"]
   );
   await conn.commit();
   return uuid;
@@ -85,7 +87,8 @@ export async function createDashboard(
 export async function getDashboardWithCards(
   conn: oracledb.Connection,
   dashboardId: string,
-  userId: string
+  userId: string,
+  access?: { roleIds?: string[]; isAdmin?: boolean }
 ): Promise<DashboardDetail> {
   const dRaw = uuidToRaw(dashboardId);
   const dRes = await conn.execute<{
@@ -108,6 +111,8 @@ export async function getDashboardWithCards(
     DASHBOARD_ID: Buffer;
     REPORT_ID: Buffer;
     REPORT_NAME: string;
+    IS_RESTRICTED?: string;
+    OWNER_USER_ID?: Buffer;
     TITLE: string;
     VIZ_TYPE: ChartViewMode;
     X_COLUMN: string | null;
@@ -115,14 +120,46 @@ export async function getDashboardWithCards(
     COL_SPAN: number;
     DISPLAY_ORDER: number;
   }>(
-    `SELECT c.CARD_ID, c.DASHBOARD_ID, c.REPORT_ID, r.REPORT_NAME, c.TITLE,
+    `SELECT c.CARD_ID, c.DASHBOARD_ID, c.REPORT_ID, r.REPORT_NAME,
+            r.IS_RESTRICTED, r.OWNER_USER_ID, c.TITLE,
             c.VIZ_TYPE, c.X_COLUMN, c.Y_COLUMN, c.COL_SPAN, c.DISPLAY_ORDER
      FROM DZ_DASHBOARD_CARDS c
      JOIN DZ_REPORTS r ON r.REPORT_ID = c.REPORT_ID
      WHERE c.DASHBOARD_ID = :1
+       AND r.IS_ARCHIVED = 'N'
      ORDER BY c.DISPLAY_ORDER, c.CREATED_AT`,
     [dRaw]
   );
+
+  const rawRows = cRes.rows ?? [];
+  let cards: DashboardCardRow[] = rawRows.map((c) => ({
+    cardId: rawToUuid(c.CARD_ID),
+    dashboardId,
+    reportId: rawToUuid(c.REPORT_ID),
+    reportName: c.REPORT_NAME,
+    title: c.TITLE,
+    vizType: c.VIZ_TYPE,
+    xColumn: c.X_COLUMN,
+    yColumn: c.Y_COLUMN,
+    colSpan: Number(c.COL_SPAN || 1),
+    displayOrder: Number(c.DISPLAY_ORDER || 1),
+  }));
+
+  const isAdmin = access?.isAdmin ?? false;
+  if (!isAdmin && cards.length > 0) {
+    const roleIds = access?.roleIds ?? (await getUserEffectiveRoleIds(conn, userId));
+    const visible = await reportRepo.filterVisibleReportsForUser(
+      conn,
+      rawRows.map((c) => ({
+        reportId: rawToUuid(c.REPORT_ID),
+        isRestricted: c.IS_RESTRICTED !== "N",
+        ownerUserId: c.OWNER_USER_ID ? rawToUuid(c.OWNER_USER_ID) : undefined,
+      })),
+      { userId, roleIds, isAdmin: false }
+    );
+    const visibleSet = new Set(visible.map((v) => v.reportId));
+    cards = cards.filter((c) => visibleSet.has(c.reportId));
+  }
 
   return {
     dashboardId,
@@ -130,18 +167,7 @@ export async function getDashboardWithCards(
     description: d.DESCRIPTION,
     ownerUserId: rawToUuid(d.OWNER_USER_ID),
     isShared: d.IS_SHARED === "Y",
-    cards: (cRes.rows ?? []).map((c) => ({
-      cardId: rawToUuid(c.CARD_ID),
-      dashboardId,
-      reportId: rawToUuid(c.REPORT_ID),
-      reportName: c.REPORT_NAME,
-      title: c.TITLE,
-      vizType: c.VIZ_TYPE,
-      xColumn: c.X_COLUMN,
-      yColumn: c.Y_COLUMN,
-      colSpan: Number(c.COL_SPAN || 1),
-      displayOrder: Number(c.DISPLAY_ORDER || 1),
-    })),
+    cards,
   };
 }
 
@@ -156,6 +182,8 @@ export async function addCardToDashboard(
     xColumn?: string;
     yColumn?: string;
     colSpan?: number;
+    roleIds?: string[];
+    isAdmin?: boolean;
   }
 ): Promise<string> {
   const { uuid, raw } = newUuidRaw();
@@ -171,6 +199,32 @@ export async function addCardToDashboard(
     throw notFoundError("Dashboard not found");
   }
 
+  // Enforce published report existence and per-report run ACL before inserting a card
+  const pubCheck = await conn.execute<{ REPORT_NAME: string }>(
+    `SELECT r.REPORT_NAME
+     FROM DZ_REPORTS r
+     JOIN DZ_REPORT_VERSIONS v ON v.VERSION_ID = r.CURRENT_VERSION_ID
+     WHERE r.REPORT_ID = :1 AND r.IS_ARCHIVED = 'N' AND v.STATUS = 'PUBLISHED'`,
+    [rRaw]
+  );
+  if (!pubCheck.rows?.[0]) {
+    throw notFoundError("Published report not found");
+  }
+
+  const isAdmin = input.isAdmin ?? false;
+  const roleIds = isAdmin ? [] : (input.roleIds ?? (await getUserEffectiveRoleIds(conn, input.userId)));
+  await authorizeReportAccess(
+    conn,
+    {
+      reportId: input.reportId,
+      userId: input.userId,
+      roleIds,
+      isAdmin,
+      requiredGrant: "canRun",
+    },
+    []
+  );
+
   const ordRes = await conn.execute<{ NEXT_ORD: number }>(
     `SELECT NVL(MAX(DISPLAY_ORDER), 0) + 1 AS NEXT_ORD FROM DZ_DASHBOARD_CARDS WHERE DASHBOARD_ID = :1`,
     [dRaw]
@@ -185,7 +239,7 @@ export async function addCardToDashboard(
       raw,
       dRaw,
       rRaw,
-      input.title.trim() || "Report Card",
+      input.title.trim() || pubCheck.rows[0].REPORT_NAME || "Report Card",
       input.vizType,
       input.xColumn?.trim() || null,
       input.yColumn?.trim() || null,
@@ -208,16 +262,12 @@ export async function removeCardFromDashboard(
   const uRaw = uuidToRaw(userId);
   const res = await conn.execute(
     `DELETE FROM DZ_DASHBOARD_CARDS
-     WHERE DASHBOARD_ID = :1
-       AND CARD_ID = :2
-       AND EXISTS (
-         SELECT 1 FROM DZ_DASHBOARDS d
-         WHERE d.DASHBOARD_ID = :3 AND d.OWNER_USER_ID = :4
-       )`,
-    [dRaw, uuidToRaw(cardId), dRaw, uRaw]
+     WHERE CARD_ID = :1
+       AND DASHBOARD_ID IN (SELECT DASHBOARD_ID FROM DZ_DASHBOARDS WHERE DASHBOARD_ID = :2 AND OWNER_USER_ID = :3)`,
+    [uuidToRaw(cardId), dRaw, uRaw]
   );
   if ((res.rowsAffected ?? 0) === 0) {
-    throw notFoundError("Dashboard card not found");
+    throw notFoundError("Card or dashboard not found");
   }
   await conn.commit();
 }

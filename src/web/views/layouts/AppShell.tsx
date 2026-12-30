@@ -50,7 +50,6 @@ export function AppShell({ title, csrfToken = "", username, permissions, childre
           <title>{esc(title)} — DataZen</title>
           <link rel="stylesheet" href="/css/app.css" />
           <script src="/js/htmx.min.js" defer></script>
-          <script src="/js/alpine.min.js" defer></script>
           <script src="/js/notifications.js" defer></script>
         </head>
         <body
@@ -127,6 +126,16 @@ export function AppShell({ title, csrfToken = "", username, permissions, childre
                       <a href="/admin/audit" class={navCls("Audit")}>
                         {navIcon("M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z")}
                         <span>Audit &amp; Ops</span>
+                      </a>
+                    </>
+                  ) : perms.includes("audit.view") ? (
+                    <>
+                      <div class="pt-4 mt-4 border-t border-[var(--border)] text-[11px] font-semibold uppercase tracking-wider text-[var(--accent-700)] px-3">
+                        Audit
+                      </div>
+                      <a href="/admin/signins" class={navCls("Sign-Ins")}>
+                        {navIcon("M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z")}
+                        <span>Sign-In Log</span>
                       </a>
                     </>
                   ) : null}

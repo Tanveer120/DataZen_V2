@@ -4,6 +4,11 @@ import { pathToFileURL } from "node:url";
 import type oracledb from "oracledb";
 import { closePool, withConnection } from "../../src/server/db/pool.js";
 import { newUuidRaw, uuidToRaw } from "../../src/server/db/raw.js";
+import { validateAdminSql } from "../../src/server/domain/sqlmode/validator.js";
+
+function isMissingTableError(err: unknown): boolean {
+  return (err as { errorNum?: number } | null)?.errorNum === 942;
+}
 
 export interface MigrationSummary {
   usersMapped: number;
@@ -32,7 +37,10 @@ export async function migrateFromV1(
   conn: oracledb.Connection,
   v1Schema = process.env.V1_SCHEMA ?? "RPTAPP"
 ): Promise<MigrationSummary> {
-  const s = v1Schema.replace(/[^A-Za-z0-9_$#]/g, "").toUpperCase();
+  if (!/^[A-Za-z][A-Za-z0-9_$#]{0,127}$/.test(v1Schema.trim())) {
+    throw new Error(`Invalid V1_SCHEMA identifier: ${v1Schema}`);
+  }
+  const s = v1Schema.trim().toUpperCase();
   const summary: MigrationSummary = {
     usersMapped: 0,
     dataSourcesMigrated: 0,
@@ -50,13 +58,15 @@ export async function migrateFromV1(
     favoritesMigrated: 0,
   };
 
+  try {
   // 1. Map v1 USER_ID -> v2 DZ_USERS.USER_ID by case-insensitive sAMAccountName (never copy password hashes)
   const v1Users = await conn.execute<{
     USER_ID: number;
     USERNAME: string;
     DISPLAY_NAME: string | null;
     EMAIL: string | null;
-  }>(`SELECT USER_ID, USERNAME, DISPLAY_NAME, EMAIL FROM ${s}.USERS`);
+    IS_ACTIVE?: string | null;
+  }>(`SELECT USER_ID, USERNAME, DISPLAY_NAME, EMAIL, IS_ACTIVE FROM ${s}.USERS`);
   const userIdMap = new Map<number, Buffer>();
 
   for (const u of v1Users.rows ?? []) {
@@ -69,11 +79,13 @@ export async function migrateFromV1(
     } else {
       const { uuid, raw } = newUuidRaw();
       const sam = u.USERNAME.toLowerCase();
+      const isInactive = u.IS_ACTIVE === "N" || u.IS_ACTIVE === "0";
+      const appEnabled = isInactive ? "N" : "Y";
       await conn.execute(
         `INSERT INTO DZ_USERS
          (USER_ID, AD_OBJECT_GUID, AD_OBJECT_SID, AD_DISTINGUISHED_NAME, SAM_ACCOUNT_NAME, DISPLAY_NAME, EMAIL, APP_ENABLED, AUTH_SOURCE)
-         VALUES (:1, :2, :3, :4, :5, :6, :7, 'Y', 'AD')`,
-        [raw, uuid, `V1-PENDING-${uuid}`, `CN=${sam},OU=V1_MIGRATED`, sam, u.DISPLAY_NAME ?? u.USERNAME, u.EMAIL]
+         VALUES (:1, :2, :3, :4, :5, :6, :7, :8, 'AD')`,
+        [raw, uuid, `V1-PENDING-${uuid}`, `CN=${sam},OU=V1_MIGRATED`, sam, u.DISPLAY_NAME ?? u.USERNAME, u.EMAIL, appEnabled]
       );
       userIdMap.set(u.USER_ID, raw);
     }
@@ -95,8 +107,8 @@ export async function migrateFromV1(
         roleIdMap.set(r.ROLE_ID, target.rows[0]!.ROLE_ID);
       }
     }
-  } catch {
-    // ROLES table optional in mocked tests
+  } catch (err) {
+    if (!isMissingTableError(err)) throw err;
   }
 
   const adminRes = await conn.execute<{ USER_ID: Buffer }>(
@@ -188,8 +200,8 @@ export async function migrateFromV1(
         summary.dataSourceColumnsMigrated += 1;
       }
     }
-  } catch {
-    // Optional in minimal mocked tests
+  } catch (err) {
+    if (!isMissingTableError(err)) throw err;
   }
 
   // 3. Report Categories
@@ -219,8 +231,8 @@ export async function migrateFromV1(
         summary.categoriesMigrated += 1;
       }
     }
-  } catch {
-    // Optional in minimal mocked tests
+  } catch (err) {
+    if (!isMissingTableError(err)) throw err;
   }
 
   // 4. Reports
@@ -277,6 +289,15 @@ export async function migrateFromV1(
   );
 
   const versionIdMap = new Map<number, Buffer>();
+  const pendingVersionPromotions: Array<{
+    versionRaw: Buffer;
+    reportRaw: Buffer;
+    targetStatus: string;
+    reportMode: string;
+    sqlMode: string | null;
+    sqlText: string | null;
+  }> = [];
+
   for (const v of v1Versions.rows ?? []) {
     const rRaw = reportIdMap.get(v.REPORT_ID);
     if (!rRaw) continue;
@@ -289,15 +310,15 @@ export async function migrateFromV1(
       versionIdMap.set(v.VERSION_ID, existing.rows[0]!.VERSION_ID);
     } else {
       const { raw } = newUuidRaw();
+      // Always insert initially as DRAFT so child metadata inserts satisfy V0020 immutability triggers
       await conn.execute(
         `INSERT INTO DZ_REPORT_VERSIONS
          (VERSION_ID, REPORT_ID, VERSION_NUMBER, STATUS, REPORT_MODE, SQL_MODE, SQL_TEXT, VISUAL_DEFINITION_JSON, DEFAULT_SORT_JSON, ROW_LIMIT, TIMEOUT_SECONDS, CREATED_BY)
-         VALUES (:1, :2, :3, :4, :5, :6, :7, :8, :9, :10, :11, 'v1-cutover')`,
+         VALUES (:1, :2, :3, 'DRAFT', :4, :5, :6, :7, :8, :9, :10, 'v1-cutover')`,
         [
           raw,
           rRaw,
           v.VERSION_NUMBER,
-          v.STATUS,
           v.REPORT_MODE,
           v.SQL_MODE,
           v.SQL_TEXT,
@@ -309,8 +330,15 @@ export async function migrateFromV1(
       );
       versionIdMap.set(v.VERSION_ID, raw);
       summary.versionsMigrated += 1;
-      if (v.STATUS === "PUBLISHED") {
-        await conn.execute(`UPDATE DZ_REPORTS SET CURRENT_VERSION_ID = :1 WHERE REPORT_ID = :2`, [raw, rRaw]);
+      if (v.STATUS !== "DRAFT") {
+        pendingVersionPromotions.push({
+          versionRaw: raw,
+          reportRaw: rRaw,
+          targetStatus: v.STATUS,
+          reportMode: v.REPORT_MODE,
+          sqlMode: v.SQL_MODE,
+          sqlText: v.SQL_TEXT,
+        });
       }
     }
   }
@@ -482,11 +510,37 @@ export async function migrateFromV1(
         summary.parametersMigrated += 1;
       }
     }
-  } catch {
-    // Optional in minimal mocked tests
+  } catch (err) {
+    if (!isMissingTableError(err)) throw err;
   }
 
-  // 7. Report Permissions & Column Restrictions
+  // Validate SQL & promote compliant versions AFTER child rows are inserted
+  for (const promo of pendingVersionPromotions) {
+    let sqlValid = true;
+    if (promo.reportMode === "SQL") {
+      if (!promo.sqlText || !promo.sqlText.trim()) {
+        sqlValid = false;
+      } else {
+        const res = validateAdminSql(promo.sqlText, promo.sqlMode === "PLACEHOLDER" ? "PLACEHOLDER" : "WRAP");
+        sqlValid = res.valid;
+      }
+    }
+    const finalStatus = sqlValid ? promo.targetStatus : "DRAFT";
+    if (finalStatus !== "DRAFT") {
+      await conn.execute(
+        `UPDATE DZ_REPORT_VERSIONS SET STATUS = :1 WHERE VERSION_ID = :2`,
+        [finalStatus, promo.versionRaw]
+      );
+      if (finalStatus === "PUBLISHED") {
+        await conn.execute(
+          `UPDATE DZ_REPORTS SET CURRENT_VERSION_ID = :1 WHERE REPORT_ID = :2`,
+          [promo.versionRaw, promo.reportRaw]
+        );
+      }
+    }
+  }
+
+  // 7. Report Permissions & Column Restrictions (fail closed if any restriction/grant cannot map!)
   try {
     const v1Perms = await conn.execute<{
       REPORT_ID: number;
@@ -499,7 +553,11 @@ export async function migrateFromV1(
     for (const perm of v1Perms.rows ?? []) {
       const rRaw = reportIdMap.get(perm.REPORT_ID);
       const gRaw = perm.GRANTEE_TYPE === "ROLE" ? roleIdMap.get(perm.GRANTEE_ID) : userIdMap.get(perm.GRANTEE_ID);
-      if (!rRaw || !gRaw) continue;
+      if (!rRaw || !gRaw) {
+        throw new Error(
+          `Unmapped permission entry during v1 cutover (report=${perm.REPORT_ID}, granteeType=${perm.GRANTEE_TYPE}, grantee=${perm.GRANTEE_ID}).`
+        );
+      }
       const existing = await conn.execute<{ CNT: number }>(
         `SELECT COUNT(*) AS CNT FROM DZ_REPORT_PERMISSIONS WHERE REPORT_ID = :1 AND GRANTEE_TYPE = :2 AND GRANTEE_ID = :3`,
         [rRaw, perm.GRANTEE_TYPE, gRaw]
@@ -525,7 +583,11 @@ export async function migrateFromV1(
     for (const cr of v1Restr.rows ?? []) {
       const rRaw = reportIdMap.get(cr.REPORT_ID);
       const gRaw = cr.GRANTEE_TYPE === "ROLE" ? roleIdMap.get(cr.GRANTEE_ID) : userIdMap.get(cr.GRANTEE_ID);
-      if (!rRaw || !gRaw) continue;
+      if (!rRaw || !gRaw) {
+        throw new Error(
+          `Unmapped hidden column restriction during v1 cutover (report=${cr.REPORT_ID}, column=${cr.COLUMN_KEY}, granteeType=${cr.GRANTEE_TYPE}, grantee=${cr.GRANTEE_ID}).`
+        );
+      }
       const existing = await conn.execute<{ CNT: number }>(
         `SELECT COUNT(*) AS CNT FROM DZ_REPORT_COLUMN_RESTRICTIONS WHERE REPORT_ID = :1 AND COLUMN_KEY = :2 AND GRANTEE_TYPE = :3 AND GRANTEE_ID = :4`,
         [rRaw, cr.COLUMN_KEY, cr.GRANTEE_TYPE, gRaw]
@@ -540,8 +602,8 @@ export async function migrateFromV1(
         summary.columnRestrictionsMigrated += 1;
       }
     }
-  } catch {
-    // Optional in minimal mocked tests
+  } catch (err) {
+    if (!isMissingTableError(err)) throw err;
   }
 
   // 8. Templates (idempotent by REPORT_ID + USER_ID + TEMPLATE_NAME)
@@ -617,6 +679,10 @@ export async function migrateFromV1(
 
   await conn.commit();
   return summary;
+  } catch (err) {
+    await conn.rollback?.().catch(() => {});
+    throw err;
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

@@ -1,9 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import http from "node:http";
 import express from "express";
 import cookieParser from "cookie-parser";
 import { flashMiddleware, setFlashNotification, getPendingFlashNotification } from "../../src/server/middleware/flash.js";
 import { AppShell } from "../../src/web/views/layouts/AppShell.js";
+
+beforeAll(() => {
+  process.env.NODE_ENV = "test";
+  process.env.ORACLE_USER = "DZAPP";
+  process.env.ORACLE_PASSWORD = "secret";
+  process.env.SESSION_SECRET = "0123456789abcdef".repeat(4);
+  process.env.DOWNLOAD_TOKEN_SECRET = "fedcba9876543210".repeat(4);
+});
 
 describe("Custom Toast Notifications", () => {
   it("sets dz_flash cookie on redirect, reads it once on next GET, and renders data-initial-toast in AppShell", async () => {
@@ -32,7 +40,7 @@ describe("Custom Toast Notifications", () => {
       expect(setCookie).toContain("dz_flash=");
       const cookiePair = setCookie.split(";")[0]!;
 
-      const getRes = await fetch(`${base}/done`, { headers: { Cookie: cookiePair } });
+      const getRes = await fetch(`${base}/done`, { headers: { Cookie: cookiePair, Accept: "text/html" } });
       expect(getRes.status).toBe(200);
       const html = await getRes.text();
       expect(html).toContain('id="dz-toast-container"');

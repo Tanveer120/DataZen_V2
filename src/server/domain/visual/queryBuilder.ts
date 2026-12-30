@@ -1,10 +1,16 @@
 import { BindCollector, isValidIdentifier, quoteIdentifier } from "../compiler/binds.js";
+import { isRegistrableObject } from "../datasources/allowlist.js";
 import { validationError } from "../errors/AppError.js";
 import type { DataxDataType } from "../../repositories/dataSourceRepo.js";
-import type { OperatorCode } from "../operators/catalogue.js";
+import { OPERATOR_CATALOGUE, type OperatorCode } from "../operators/catalogue.js";
 import { validateAliases } from "./aliases.js";
 import { validateJoins } from "./joins.js";
-import type { ApprovedDataSourceCatalog, VisualAggregation, VisualDefinition } from "./schema.js";
+import {
+  VisualDefinitionSchema,
+  type ApprovedDataSourceCatalog,
+  type VisualAggregation,
+  type VisualDefinition,
+} from "./schema.js";
 
 export interface VisualCompiledResult {
   sql: string;
@@ -36,8 +42,8 @@ function assertAliasAndColumn(
   alias: string,
   columnName: string,
   aliasToSource: Map<string, string>,
-  catalog?: ApprovedDataSourceCatalog
-): void {
+  catalog: ApprovedDataSourceCatalog
+): DataxDataType {
   const sourceId = aliasToSource.get(alias);
   if (!sourceId) {
     throw validationError(`Unknown table alias "${alias}".`);
@@ -45,18 +51,45 @@ function assertAliasAndColumn(
   if (!isValidIdentifier(columnName)) {
     throw validationError(`Invalid column identifier "${columnName}".`);
   }
-  if (catalog) {
-    const ds = catalog.get(sourceId);
-    if (!ds || !ds.columns.has(columnName.toUpperCase())) {
-      throw validationError(`Column "${columnName}" is not present in approved data source "${ds?.oracleName ?? sourceId}".`);
-    }
+  const ds = catalog.get(sourceId);
+  const colType = ds?.columns.get(columnName.toUpperCase());
+  if (!ds || !colType) {
+    throw validationError(`Column "${columnName}" is not present in approved data source "${ds?.oracleName ?? sourceId}".`);
   }
+  return colType;
+}
+
+export function extractVisualBaseFilterBinds(visualDefinitionJson: string | null | undefined): Record<string, unknown> {
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  if (!visualDefinitionJson) return out;
+  try {
+    const parsed = JSON.parse(visualDefinitionJson) as { baseFilters?: Array<{ operator?: string; value?: unknown }> };
+    if (!Array.isArray(parsed?.baseFilters)) return out;
+    let idx = 0;
+    for (const bf of parsed.baseFilters) {
+      if (!bf || bf.operator === "IS_NULL" || bf.operator === "IS_NOT_NULL") continue;
+      if (bf.value !== undefined && bf.value !== null && String(bf.value).trim() !== "") {
+        out[`dz_bf_${idx++}`] = bf.value;
+      }
+    }
+  } catch {
+    return out;
+  }
+  return out;
 }
 
 export function buildVisualQuery(
   def: VisualDefinition,
-  catalog?: ApprovedDataSourceCatalog
+  catalog: ApprovedDataSourceCatalog
 ): VisualCompiledResult {
+  if (!catalog) {
+    throw validationError("Approved data source catalog is required.");
+  }
+  const schemaCheck = VisualDefinitionSchema.safeParse(def);
+  if (!schemaCheck.success) {
+    throw validationError(schemaCheck.error.issues[0]?.message ?? "Invalid visual report definition.");
+  }
+
   const validAliases = validateAliases(def);
   validateJoins(def, catalog);
 
@@ -69,7 +102,19 @@ export function buildVisualQuery(
     aliasToSource.set(j.rightAlias, j.rightSourceId);
   }
 
-  const binds = new BindCollector();
+  for (const sourceId of new Set(aliasToSource.values())) {
+    const entry = catalog.get(sourceId);
+    if (!entry) {
+      throw validationError(`Data source "${sourceId}" is not active.`);
+    }
+    const check = isRegistrableObject(entry.oracleOwner, entry.oracleName);
+    if (!check.ok) {
+      throw validationError(check.reason);
+    }
+  }
+
+  // Reserve dz_bf_* prefix exclusively for visual base filters so runtime user filters (dz_b*) never collide
+  const binds = new BindCollector("dz_bf_");
   const selectParts: string[] = [];
   const groupByParts: string[] = [];
   let hasAggregate = false;
@@ -81,7 +126,7 @@ export function buildVisualQuery(
     if (!validAliases.has(col.tableAlias)) {
       throw validationError(`Unknown table alias "${col.tableAlias}" on column "${col.columnKey}".`);
     }
-    assertAliasAndColumn(col.tableAlias, col.columnName, aliasToSource, catalog);
+    const trustedType = assertAliasAndColumn(col.tableAlias, col.columnName, aliasToSource, catalog);
     if (!isValidIdentifier(col.columnKey)) {
       throw validationError(`Invalid columnKey "${col.columnKey}".`);
     }
@@ -110,15 +155,16 @@ export function buildVisualQuery(
       resultAlias: upperKey,
       sourceExpression: quoteIdentifier(upperKey),
       displayLabel: col.displayLabel.trim() || upperKey,
-      dataxDataType: agg === "COUNT" ? "NUMBER" : col.dataxDataType,
+      dataxDataType: agg === "COUNT" ? "NUMBER" : trustedType,
       isSelectable: true,
       isDefaultOutput: col.isDefaultOutput ?? true,
       isSortable: col.isSortable ?? true,
     });
   }
 
-  const baseOwner = catalog ? catalog.get(def.baseTable.sourceId)!.oracleOwner : def.baseTable.oracleOwner;
-  const baseName = catalog ? catalog.get(def.baseTable.sourceId)!.oracleName : def.baseTable.oracleName;
+  const baseEntry = catalog.get(def.baseTable.sourceId)!;
+  const baseOwner = baseEntry.oracleOwner;
+  const baseName = baseEntry.oracleName;
 
   const fromTables = [
     `${quoteIdentifier(baseOwner)}.${quoteIdentifier(baseName)} ${quoteIdentifier(def.baseTable.alias)}`,
@@ -140,10 +186,34 @@ export function buildVisualQuery(
     }
   }
 
-  const fromClause = `FROM ${fromTables.join(", ")}`;
+  if (fromTables.length > 1 && joinClauses.length > 0) {
+    // Convert WHERE_EQUI comma joins to ANSI INNER JOIN when mixed with ANSI joins to avoid ORA-00904
+    const baseTbl = fromTables[0]!;
+    const ansiRebuilt: string[] = [];
+    let equiIdx = 0;
+    for (const j of def.joins) {
+      const rEntry = catalog.get(j.rightSourceId)!;
+      const onExpr = `${quoteIdentifier(j.leftAlias)}.${quoteIdentifier(j.leftColumn)} = ${quoteIdentifier(j.rightAlias)}.${quoteIdentifier(j.rightColumn)}`;
+      const kw = j.joinType === "LEFT" ? "LEFT JOIN" : "INNER JOIN";
+      ansiRebuilt.push(`${kw} ${quoteIdentifier(rEntry.oracleOwner)}.${quoteIdentifier(rEntry.oracleName)} ${quoteIdentifier(j.rightAlias)} ON ${onExpr}`);
+      if (j.joinType === "WHERE_EQUI") {
+        whereParts.splice(equiIdx, 1);
+      } else {
+        equiIdx++;
+      }
+    }
+    fromTables.length = 0;
+    fromTables.push(baseTbl);
+    joinClauses.length = 0;
+    joinClauses.push(...ansiRebuilt);
+  }
+  const finalFromClause = `FROM ${fromTables.join(", ")}`;
 
   for (const bf of def.baseFilters) {
-    assertAliasAndColumn(bf.tableAlias, bf.columnName, aliasToSource, catalog);
+    const bfType = assertAliasAndColumn(bf.tableAlias, bf.columnName, aliasToSource, catalog);
+    if (bfType === "CLOB" && bf.operator !== "IS_NULL" && bf.operator !== "IS_NOT_NULL") {
+      throw validationError(`Base filter operator "${bf.operator}" is not supported on CLOB column "${bf.columnName}".`);
+    }
     const ref = `${quoteIdentifier(bf.tableAlias)}.${quoteIdentifier(bf.columnName)}`;
     switch (bf.operator) {
       case "IS_NULL":
@@ -152,36 +222,37 @@ export function buildVisualQuery(
       case "IS_NOT_NULL":
         whereParts.push(`${ref} IS NOT NULL`);
         break;
-      case "EQ":
-        whereParts.push(`${ref} = :${binds.add(bf.value ?? null)}`);
-        break;
-      case "NEQ":
-        whereParts.push(`${ref} != :${binds.add(bf.value ?? null)}`);
-        break;
-      case "GT":
-        whereParts.push(`${ref} > :${binds.add(bf.value ?? null)}`);
-        break;
-      case "GTE":
-        whereParts.push(`${ref} >= :${binds.add(bf.value ?? null)}`);
-        break;
-      case "LT":
-        whereParts.push(`${ref} < :${binds.add(bf.value ?? null)}`);
-        break;
-      case "LTE":
-        whereParts.push(`${ref} <= :${binds.add(bf.value ?? null)}`);
-        break;
       default:
-        throw validationError(`Unsupported base filter operator "${String(bf.operator)}".`);
+        if (bf.value === undefined || bf.value === null || String(bf.value).trim() === "") {
+          throw validationError(`Base filter "${bf.operator}" on "${bf.columnName}" requires a non-empty value.`);
+        }
+        if (bf.operator === "EQ") whereParts.push(`${ref} = :${binds.add(bf.value)}`);
+        else if (bf.operator === "NEQ") whereParts.push(`${ref} != :${binds.add(bf.value)}`);
+        else if (bf.operator === "GT") whereParts.push(`${ref} > :${binds.add(bf.value)}`);
+        else if (bf.operator === "GTE") whereParts.push(`${ref} >= :${binds.add(bf.value)}`);
+        else if (bf.operator === "LT") whereParts.push(`${ref} < :${binds.add(bf.value)}`);
+        else if (bf.operator === "LTE") whereParts.push(`${ref} <= :${binds.add(bf.value)}`);
+        else throw validationError(`Unsupported base filter operator "${String(bf.operator)}".`);
     }
   }
 
+  const seenParams = new Set<string>();
   for (const p of def.parameters ?? []) {
-    if (!p.tableAlias || !p.columnName) continue;
-    assertAliasAndColumn(p.tableAlias, p.columnName, aliasToSource, catalog);
     const paramName = p.paramName.trim();
     if (!isValidIdentifier(paramName)) {
       throw validationError(`Invalid parameter name "${paramName}".`);
     }
+    if (/^(dz_|dx_)/i.test(paramName)) {
+      throw validationError(`Parameter name "${paramName}" uses a reserved prefix (dz_/dx_).`);
+    }
+    const upperParam = paramName.toUpperCase();
+    if (seenParams.has(upperParam)) {
+      throw validationError(`Duplicate parameter name "${paramName}".`);
+    }
+    seenParams.add(upperParam);
+
+    if (!p.tableAlias || !p.columnName) continue;
+    assertAliasAndColumn(p.tableAlias, p.columnName, aliasToSource, catalog);
     const ref = `${quoteIdentifier(p.tableAlias)}.${quoteIdentifier(p.columnName)}`;
     const matchType = p.matchType ?? (p.isMultiValue ? "IN" : "EQ");
     if (matchType === "IN") {
@@ -206,30 +277,53 @@ export function buildVisualQuery(
     orderByParts.push(`${quoteIdentifier(upperKey)} ${dir}`);
   }
 
+  const seenFilterKeys = new Set<string>();
   const compiledFilters: VisualCompiledResult["filterFields"] = def.filterFields.map((f) => {
     assertAliasAndColumn(f.tableAlias, f.columnName, aliasToSource, catalog);
     if (!isValidIdentifier(f.fieldKey)) {
       throw validationError(`Invalid filter fieldKey "${f.fieldKey}".`);
     }
     const upperFieldKey = f.fieldKey.toUpperCase();
-    if (!seenKeys.has(upperFieldKey)) {
+    if (seenFilterKeys.has(upperFieldKey)) {
+      throw validationError(`Duplicate filter fieldKey "${upperFieldKey}".`);
+    }
+    seenFilterKeys.add(upperFieldKey);
+    const projectedCol = compiledColumns.find((c) => c.columnKey === upperFieldKey);
+    if (!projectedCol) {
       throw validationError(`Filter field "${upperFieldKey}" must match a projected output column so WRAP mode can filter it.`);
+    }
+    const trustedType = projectedCol.dataxDataType;
+    const normalizedOps: OperatorCode[] = [];
+    for (const rawOp of f.allowedOperators) {
+      const mapped = (rawOp === ("CONTAINS" as unknown) ? "LIKE" : rawOp) as OperatorCode;
+      const opDef = OPERATOR_CATALOGUE[mapped];
+      if (!opDef) {
+        throw validationError(`Unsupported filter operator "${String(rawOp)}" on field "${upperFieldKey}".`);
+      }
+      if (!opDef.legalTypes.includes(trustedType)) {
+        throw validationError(
+          `Operator "${mapped}" is incompatible with ${trustedType} column "${upperFieldKey}".`
+        );
+      }
+      if (!normalizedOps.includes(mapped)) {
+        normalizedOps.push(mapped);
+      }
     }
     return {
       fieldKey: upperFieldKey,
       displayLabel: f.displayLabel.trim() || upperFieldKey,
       expression: quoteIdentifier(upperFieldKey),
-      dataxDataType: f.dataxDataType,
+      dataxDataType: trustedType,
       isCaseInsensitive: Boolean(f.isCaseInsensitive),
       isLargeInputEnabled: Boolean(f.isLargeInputEnabled),
-      allowedOperators: f.allowedOperators,
+      allowedOperators: normalizedOps,
     };
   });
 
   const distinctKw = def.distinct && !hasAggregate ? "DISTINCT " : "";
   const lines = [
     `SELECT ${distinctKw}${selectParts.join(", ")}`,
-    fromClause,
+    finalFromClause,
     ...joinClauses,
     ...(whereParts.length > 0 ? [`WHERE ${whereParts.join(" AND ")}`] : []),
     ...(hasAggregate && groupByParts.length > 0 ? [`GROUP BY ${groupByParts.join(", ")}`] : []),

@@ -89,12 +89,12 @@ describe("Phase 10: Visual Report Builder", () => {
         `SELECT "T0"."CUST_NAME" AS "CUST_NAME", SUM("T1"."AMOUNT") AS "TOTAL_SPEND"`,
         `FROM "SALES"."V_CUSTOMERS" "T0"`,
         `LEFT JOIN "SALES"."V_ORDERS" "T1" ON "T0"."CUST_ID" = "T1"."CUST_ID"`,
-        `WHERE "T0"."STATUS" = :dz_b0`,
+        `WHERE "T0"."STATUS" = :dz_bf_0`,
         `GROUP BY "T0"."CUST_NAME"`,
         `ORDER BY "TOTAL_SPEND" DESC`,
       ].join("\n")
     );
-    expect(compiled.bindParams).toEqual({ dz_b0: "ACTIVE" });
+    expect(compiled.bindParams).toEqual({ dz_bf_0: "ACTIVE" });
     expect(compiled.columns).toHaveLength(2);
     expect(compiled.filterFields[0]?.fieldKey).toBe("CUST_NAME");
   });

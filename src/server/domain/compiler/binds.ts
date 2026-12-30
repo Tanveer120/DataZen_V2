@@ -1,15 +1,22 @@
+import { validationError } from "../errors/AppError.js";
+
 export class BindCollector {
   private counter = 0;
-  readonly binds: Record<string, unknown> = {};
+  private prefix: string;
+  readonly binds: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+
+  constructor(prefix = "dz_b") {
+    this.prefix = prefix;
+  }
 
   add(value: unknown): string {
-    const name = `dz_b${this.counter++}`;
+    const name = `${this.prefix}${this.counter++}`;
     this.binds[name] = value;
     return name;
   }
 
   addBetween(lo: unknown, hi: unknown): string {
-    const base = `dz_b${this.counter++}`;
+    const base = `${this.prefix}${this.counter++}`;
     this.binds[`${base}_lo`] = lo;
     this.binds[`${base}_hi`] = hi;
     return base;
@@ -28,7 +35,7 @@ export function isValidIdentifier(name: string): boolean {
 
 export function quoteIdentifier(name: string): string {
   if (!isValidIdentifier(name)) {
-    throw new Error(`Invalid Oracle identifier: ${name}`);
+    throw validationError(`Invalid Oracle identifier: ${name}`);
   }
   return `"${name.toUpperCase()}"`;
 }

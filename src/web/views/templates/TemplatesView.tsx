@@ -42,7 +42,7 @@ export function TemplateReconcileDialog(props: {
           </div>
           <button
             type="button"
-            onclick="this.closest('dialog').remove()"
+            data-dismiss-closest="dialog"
             class="text-xs px-2 py-1 rounded-lg border border-[var(--border)] hover:bg-[var(--surface-sunken)]"
           >
             Close
@@ -75,7 +75,7 @@ export function TemplateReconcileDialog(props: {
             hx-delete={`/templates/${esc(props.templateId)}`}
             hx-target={`#tpl-row-${esc(props.templateId)}`}
             hx-swap="outerHTML"
-            onclick="this.closest('dialog').remove()"
+            data-dismiss-closest="dialog"
             class="px-3 py-1.5 rounded border border-[var(--err-600)] text-[var(--err-600)] text-xs font-medium"
           >
             Delete Template

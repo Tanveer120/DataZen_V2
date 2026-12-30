@@ -12,6 +12,8 @@ import { createRateLimiter } from "./server/middleware/rateLimit.js";
 import { csrfProtection } from "./server/middleware/csrf.js";
 import { flashMiddleware } from "./server/middleware/flash.js";
 import { authenticatePage, isAdminPermissions } from "./server/middleware/authenticate.js";
+import { COOKIE_AT } from "./server/auth/cookies.js";
+import { verifyAccessToken } from "./server/auth/jwt.js";
 import { notFoundHandler, errorHandler } from "./server/middleware/errorHandler.js";
 import { withConnection, getPoolStats } from "./server/db/pool.js";
 import { createAuthRouter } from "./web/routes/auth.js";
@@ -63,17 +65,31 @@ export function createApp(): express.Express {
       logger: getLogger(),
       quietReqLogger: true,
       autoLogging: { ignore: (req) => req.url === "/api/v1/auth/status" },
+      serializers: {
+        req(rawReq) {
+          const urlStr = typeof rawReq.url === "string" ? rawReq.url : "";
+          const redactedUrl = urlStr
+            .replace(/([?&](?:token|id|code|secret|password|api_?key|_?csrf|session)=)[^&]*/gi, "$1[REDACTED]")
+            .replace(/(%26|%3f)(?:token|id|code|secret|password|api_?key|_?csrf|session)%3d[^&%]*/gi, "$1[REDACTED]");
+          return {
+            id: rawReq.id,
+            method: rawReq.method,
+            url: redactedUrl,
+          };
+        },
+        res(rawRes) {
+          return {
+            statusCode: rawRes.statusCode,
+          };
+        },
+      },
     })
   );
-  app.use(cookieParser());
-  app.use(flashMiddleware);
-  app.use(express.urlencoded({ extended: true, limit: "5mb" }));
-  app.use(express.json({ limit: "256kb" }));
-
   const globalLimiter = createRateLimiter(env.RATE_LIMIT_GLOBAL_PER_MIN, 60_000);
+  const statusLimiter = createRateLimiter(Math.max(env.RATE_LIMIT_GLOBAL_PER_MIN, 120), 60_000);
   app.use((req, res, next) => {
-    if (req.path === "/api/v1/auth/status") return next();
-    const rl = globalLimiter.check(req.ip ?? "unknown");
+    const limiter = req.path === "/api/v1/auth/status" ? statusLimiter : globalLimiter;
+    const rl = limiter.check(req.ip ?? "unknown");
     if (!rl.allowed) {
       if (rl.retryAfterSec) res.setHeader("Retry-After", String(rl.retryAfterSec));
       res.status(429).json({
@@ -83,6 +99,28 @@ export function createApp(): express.Express {
     }
     next();
   });
+  app.use(cookieParser());
+  app.use(flashMiddleware);
+  const smallUrlencoded = express.urlencoded({ extended: true, limit: "256kb" });
+  const largeUrlencoded = express.urlencoded({ extended: true, limit: "5mb" });
+  app.use((req, res, next) => {
+    const rawCookie = typeof req.cookies?.[COOKIE_AT] === "string" ? req.cookies[COOKIE_AT] : null;
+    const rawBearer =
+      typeof req.headers.authorization === "string" && req.headers.authorization.startsWith("Bearer ")
+        ? req.headers.authorization.slice(7)
+        : null;
+    const rawToken = rawCookie ?? rawBearer;
+    const hasVerifiedAuth = Boolean(rawToken && verifyAccessToken(rawToken));
+    const needsLargeForm =
+      hasVerifiedAuth &&
+      (req.path.startsWith("/reports/") || req.path.startsWith("/exports") || req.path.startsWith("/api/"));
+    if (needsLargeForm) {
+      largeUrlencoded(req, res, next);
+      return;
+    }
+    smallUrlencoded(req, res, next);
+  });
+  app.use(express.json({ limit: "256kb" }));
 
   const staticMaxAge = env.NODE_ENV === "production" ? "7d" : 0;
   app.use(
@@ -98,30 +136,43 @@ export function createApp(): express.Express {
     express.static(path.resolve("public/fonts"), { maxAge: staticMaxAge })
   );
 
-  // Health & readiness (unauthenticated — minimal status only)
-  app.get("/api/health", async (_req, res) => {
-    let oracleStatus: "ok" | "down" = "down";
-    try {
-      await withConnection(async (conn) => {
-        await conn.execute("SELECT 1 FROM DUAL");
-      });
-      oracleStatus = "ok";
-    } catch {
-      oracleStatus = "down";
-    }
+  // Health & readiness (unauthenticated — minimal status only, cached with in-flight coalescing to prevent pool exhaustion)
+  let cachedHealth: { ok: boolean; expiresAt: number } | null = null;
+  let healthProbePromise: Promise<boolean> | null = null;
 
-    res.json({
-      status: oracleStatus === "ok" ? "ok" : "degraded",
-    });
+  async function probeOracleHealth(): Promise<boolean> {
+    const now = Date.now();
+    if (cachedHealth && now < cachedHealth.expiresAt) {
+      return cachedHealth.ok;
+    }
+    if (healthProbePromise) return healthProbePromise;
+    healthProbePromise = (async () => {
+      let ok = false;
+      try {
+        await withConnection(async (conn) => {
+          await conn.execute("SELECT 1 FROM DUAL");
+        });
+        ok = true;
+      } catch {
+        ok = false;
+      }
+      cachedHealth = { ok, expiresAt: Date.now() + 5000 };
+      healthProbePromise = null;
+      return ok;
+    })();
+    return healthProbePromise;
+  }
+
+  app.get("/api/health", async (_req, res) => {
+    const ok = await probeOracleHealth();
+    res.json({ status: ok ? "ok" : "degraded" });
   });
 
   app.get("/api/ready", async (_req, res) => {
-    try {
-      await withConnection(async (conn) => {
-        await conn.execute("SELECT 1 FROM DUAL");
-      });
+    const ok = await probeOracleHealth();
+    if (ok) {
       res.json({ ready: true });
-    } catch {
+    } else {
       res.status(503).json({ ready: false });
     }
   });

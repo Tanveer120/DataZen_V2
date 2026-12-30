@@ -4,6 +4,7 @@ import express from "express";
 import cookieParser from "cookie-parser";
 import { signAccessToken } from "../../src/server/auth/jwt.js";
 import { COOKIE_AT } from "../../src/server/auth/cookies.js";
+import { setCachedSession, clearAllSessionCache } from "../../src/server/auth/permissions.js";
 import { authenticateApi, authenticatePage } from "../../src/server/middleware/authenticate.js";
 import {
   isMaintenanceMode,
@@ -20,6 +21,7 @@ import type { DirectoryPort } from "../../src/server/auth/ad/authenticate.js";
 describe("Maintenance Mode", () => {
   afterEach(() => {
     setMaintenanceModeCache(false);
+    clearAllSessionCache();
   });
 
   it("logs out non-admin users immediately on page and API requests while allowing admins", async () => {
@@ -46,6 +48,23 @@ describe("Maintenance Mode", () => {
       sam: "sysadmin",
       name: "System Admin",
       perm: ["admin.surface", "report.run"],
+    });
+
+    setCachedSession("22222222-2222-4222-8222-222222222222", {
+      appEnabled: true,
+      directoryDisabled: false,
+      revoked: false,
+      expiresAtMs: Date.now() + 60_000,
+      permissionEpoch: 1,
+      permissions: ["report.run"],
+    });
+    setCachedSession("44444444-4444-4444-8444-444444444444", {
+      appEnabled: true,
+      directoryDisabled: false,
+      revoked: false,
+      expiresAtMs: Date.now() + 60_000,
+      permissionEpoch: 1,
+      permissions: ["admin.surface", "report.run"],
     });
 
     setMaintenanceModeCache(true);

@@ -65,8 +65,9 @@ function initSqlBuilderControls(): void {
   const addParamBtn = document.getElementById("sql-add-param");
   const paramsList = document.getElementById("sql-params-list");
   if (addParamBtn && paramsList) {
+    let nextParamIdx = paramsList.querySelectorAll("[data-param-row]").length;
     addParamBtn.addEventListener("click", () => {
-      const idx = paramsList.querySelectorAll("[data-param-row]").length;
+      const idx = nextParamIdx++;
       const row = document.createElement("div");
       row.setAttribute("data-param-row", "true");
       row.className = "flex flex-wrap items-center gap-2 p-2 rounded-lg border border-[var(--border)] bg-[var(--accent-050)]/40 text-xs";

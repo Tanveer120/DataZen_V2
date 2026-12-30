@@ -1,10 +1,17 @@
 import { Router, type Request, type Response } from "express";
-import { withConnection } from "../../server/db/pool.js";
+import { withConnection, withReportConnection } from "../../server/db/pool.js";
 import { safeErrorMessage } from "../../server/db/errorMapper.js";
 import { authenticatePage, authorize } from "../../server/middleware/authenticate.js";
 import { setFlashNotification } from "../../server/middleware/flash.js";
 import { describeSqlQuery } from "../../server/services/describeService.js";
 import { getSqlDraft, saveSqlDraft, runSqlTestPreview } from "../../server/services/sqlReportService.js";
+import { listActiveSourceKeys } from "../../server/repositories/dataSourceRepo.js";
+import {
+  assertVersionBelongsToReport,
+  authorizeReportEdit,
+  buildReportActor,
+} from "../../server/services/reportLifecycleService.js";
+import { recordAuditEvent } from "../../server/services/auditService.js";
 import { SqlBuilderView, DescribeDiffPartial, TestGridPartial } from "../views/builders/SqlBuilderView.js";
 
 export function createSqlBuilderRouter(): Router {
@@ -15,7 +22,10 @@ export function createSqlBuilderRouter(): Router {
     res.setHeader("Cache-Control", "private, no-store");
     const reportId = String(req.params.reportId);
     const saved = req.query.saved === "1";
-    const draft = await withConnection((conn) => getSqlDraft(conn, reportId));
+    const draft = await withConnection(async (conn) => {
+      const actor = await buildReportActor(conn, req.auth!);
+      return getSqlDraft(conn, reportId, actor);
+    });
     res.type("html").send(
       String(SqlBuilderView({ draft, saved, csrfToken: req.auth?.csrfToken, username: req.auth?.displayName }))
     );
@@ -23,23 +33,74 @@ export function createSqlBuilderRouter(): Router {
 
   router.post("/reports/:reportId/versions/:versionId/describe", async (req: Request, res: Response) => {
     const reportId = String(req.params.reportId);
+    const versionId = String(req.params.versionId);
     const { sqlText = "", sqlMode = "WRAP" } = req.body as { sqlText?: string; sqlMode?: "WRAP" | "PLACEHOLDER" };
     try {
-      const result = await withConnection(async (conn) => {
-        const draft = await getSqlDraft(conn, reportId);
-        return describeSqlQuery(conn, sqlText, sqlMode === "PLACEHOLDER" ? "PLACEHOLDER" : "WRAP", draft.columns);
+      const prepared = await withConnection(async (conn) => {
+        const actor = await buildReportActor(conn, req.auth!);
+        const draft = await getSqlDraft(conn, reportId, actor);
+        await assertVersionBelongsToReport(conn, reportId, versionId);
+        const sources = await listActiveSourceKeys(conn);
+        return { draft, sources };
       });
-      res.type("html").send(String(DescribeDiffPartial({ result })));
+      const described = await withReportConnection(
+        async (rConn) => {
+          rConn.callTimeout = 30_000;
+          return describeSqlQuery(
+            rConn,
+            sqlText,
+            sqlMode === "PLACEHOLDER" ? "PLACEHOLDER" : "WRAP",
+            prepared.draft.columns,
+            {
+              approvedSources: prepared.sources.qualified,
+              approvedUnqualifiedNames: prepared.sources.names,
+            }
+          );
+        },
+        { readOnlyTransaction: true }
+      );
+      void recordAuditEvent({
+        eventCategory: "REPORT",
+        eventType: "REPORT_PREVIEW_EXECUTED",
+        actorUserId: req.auth!.userId,
+        actorUsername: req.auth!.username,
+        targetType: "REPORT",
+        targetId: reportId,
+        detail: { mode: "SQL_DESCRIBE", versionId },
+      });
+      res.type("html").send(String(DescribeDiffPartial({ result: described })));
     } catch (err) {
-      res.status(200).type("html").send(String(DescribeDiffPartial({ error: (err as Error).message })));
+      res.status(200).type("html").send(String(DescribeDiffPartial({ error: safeErrorMessage(err) })));
     }
   });
 
   router.post("/reports/:reportId/versions/:versionId/test", async (req: Request, res: Response) => {
+    const reportId = String(req.params.reportId);
+    const versionId = String(req.params.versionId);
     const { sqlText = "", sqlMode = "WRAP" } = req.body as { sqlText?: string; sqlMode?: "WRAP" | "PLACEHOLDER" };
     try {
-      const result = await withConnection((conn) =>
-        runSqlTestPreview(conn, sqlText, sqlMode === "PLACEHOLDER" ? "PLACEHOLDER" : "WRAP")
+      const sources = await withConnection(async (conn) => {
+        const actor = await buildReportActor(conn, req.auth!);
+        await authorizeReportEdit(conn, { ...actor, reportId });
+        await assertVersionBelongsToReport(conn, reportId, versionId);
+        return listActiveSourceKeys(conn);
+      });
+      const result = await withReportConnection(
+        (rConn) =>
+          runSqlTestPreview(
+            rConn,
+            sqlText,
+            sqlMode === "PLACEHOLDER" ? "PLACEHOLDER" : "WRAP",
+            {},
+            {
+              reportId,
+              versionId,
+              actorUsername: req.auth!.username,
+              approvedSources: sources.qualified,
+              approvedUnqualifiedNames: sources.names,
+            }
+          ),
+        { readOnlyTransaction: true }
       );
       res.type("html").send(String(TestGridPartial(result)));
     } catch (err) {
@@ -79,30 +140,45 @@ export function createSqlBuilderRouter(): Router {
         };
       });
 
-    await withConnection(async (conn) => {
-      let columns: Array<{ columnKey: string; displayLabel: string; dataxDataType: "TEXT" | "NUMBER" | "DATE" | "CLOB" }> | undefined;
-      try {
-        const draft = await getSqlDraft(conn, reportId);
-        const described = await describeSqlQuery(conn, sqlText, sqlMode, draft.columns);
-        if (described.columns.length > 0) {
-          columns = described.columns.map((c) => ({
-            columnKey: c.columnName,
-            displayLabel: c.columnName,
-            dataxDataType: c.dataxDataType,
-          }));
-        }
-      } catch {
-        // Proceed with saving SQL and parameters even if describe fails
-      }
-      await saveSqlDraft(conn, {
+    const preparedSave = await withConnection(async (conn) => {
+      const actor = await buildReportActor(conn, req.auth!);
+      const draft = await getSqlDraft(conn, reportId, actor);
+      await assertVersionBelongsToReport(conn, reportId, versionId);
+      const sources = await listActiveSourceKeys(conn);
+      return { actor, draft, sources };
+    });
+
+    // Always describe SQL on the sandboxed read-only report pool (never the metadata schema owner)
+    const described = await withReportConnection(
+      async (rConn) => {
+        rConn.callTimeout = 30_000;
+        return describeSqlQuery(rConn, sqlText, sqlMode, preparedSave.draft.columns, {
+          approvedSources: preparedSave.sources.qualified,
+          approvedUnqualifiedNames: preparedSave.sources.names,
+        });
+      },
+      { readOnlyTransaction: true }
+    );
+    const activeColumns = described.columns
+      .filter((c) => c.diffStatus !== "REMOVED")
+      .map((c) => ({
+        columnKey: c.columnName,
+        displayLabel: c.columnName,
+        dataxDataType: c.dataxDataType,
+      }));
+
+    await withConnection((conn) =>
+      saveSqlDraft(conn, {
+        reportId,
         versionId,
         sqlText,
         sqlMode,
-        columns,
+        columns: activeColumns.length > 0 ? activeColumns : undefined,
         parameters,
         actorUsername: req.auth?.username,
-      });
-    });
+        actor: preparedSave.actor,
+      })
+    );
     setFlashNotification(res, {
       type: "success",
       title: "SQL Draft Saved",

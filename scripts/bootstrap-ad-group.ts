@@ -1,6 +1,7 @@
 import "dotenv/config";
 import oracledb from "oracledb";
 import { newUuidRaw } from "../src/server/db/raw.js";
+import { insertAuditEvent } from "../src/server/services/auditService.js";
 
 /**
  * Seeds the initial SYS_ADMIN AD group mapping before first sign-in.
@@ -14,6 +15,9 @@ async function main() {
 
   if (!sid || !/^S-1-\d+(-\d+)+$/.test(sid)) {
     throw new Error("AD_GROUP_SID (e.g. S-1-5-21-...) environment variable is required");
+  }
+  if (!process.env.ORACLE_USER || !process.env.ORACLE_PASSWORD) {
+    throw new Error("ORACLE_USER and ORACLE_PASSWORD environment variables are required.");
   }
 
   const conn = await oracledb.getConnection({
@@ -42,6 +46,19 @@ async function main() {
        WHEN NOT MATCHED THEN INSERT (MAPPING_ID, AD_GROUP_SID, AD_GROUP_DN, AD_GROUP_NAME, ROLE_ID, IS_ACTIVE)
          VALUES (:5, :6, :7, :8, :9, 'Y')`,
       [sid, roleId, name, dn, mappingId, sid, dn, name, roleId]
+    );
+    await insertAuditEvent(
+      conn,
+      {
+        eventCategory: "ADMIN",
+        eventType: "ADMIN_AD_GROUP_MAPPED",
+        actorUsername: "bootstrap-cli",
+        targetType: "AD_GROUP_MAPPING",
+        targetId: sid,
+        targetLabel: `${name} -> SYS_ADMIN`,
+        detail: { adGroupSid: sid, adGroupName: name, roleCode: "SYS_ADMIN" },
+      },
+      { commit: false }
     );
     await conn.commit();
     console.log(`Mapped AD group '${name}' (${sid}) -> SYS_ADMIN`);

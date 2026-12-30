@@ -1,0 +1,38 @@
+-- Phase 6: Link DZ_REPORT_FILTER_FIELDS to source columns and sensitivity flag
+
+BEGIN
+  EXECUTE IMMEDIATE q'[ALTER TABLE DZ_REPORT_FILTER_FIELDS ADD (
+    SOURCE_COLUMN_KEY VARCHAR2(128),
+    IS_SENSITIVE      CHAR(1) DEFAULT 'N' NOT NULL,
+    CONSTRAINT CHK_DZ_RFF_SENSITIVE CHECK (IS_SENSITIVE IN ('Y','N'))
+  )]';
+EXCEPTION
+  WHEN OTHERS THEN
+    IF SQLCODE NOT IN (-1430, -2260, -2264) THEN
+      RAISE;
+    END IF;
+END;
+/
+
+UPDATE DZ_REPORT_FILTER_FIELDS ff
+   SET ff.SOURCE_COLUMN_KEY = COALESCE(
+         ff.SOURCE_COLUMN_KEY,
+         (
+           SELECT c.COLUMN_KEY
+             FROM DZ_REPORT_COLUMNS c
+            WHERE c.VERSION_ID = ff.VERSION_ID
+              AND UPPER(c.COLUMN_KEY) = UPPER(ff.FIELD_KEY)
+              AND ROWNUM = 1
+         )
+       ),
+       ff.IS_SENSITIVE = CASE
+         WHEN EXISTS (
+           SELECT 1
+             FROM DZ_REPORT_COLUMNS c
+            WHERE c.VERSION_ID = ff.VERSION_ID
+              AND UPPER(c.COLUMN_KEY) = UPPER(COALESCE(ff.SOURCE_COLUMN_KEY, ff.FIELD_KEY))
+              AND c.IS_SENSITIVE = 'Y'
+         ) THEN 'Y'
+         ELSE ff.IS_SENSITIVE
+       END
+/

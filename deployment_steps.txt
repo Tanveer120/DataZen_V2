@@ -1,0 +1,1954 @@
+================================================================================
+DATAZEN V2 - COMPLETE WINDOWS SERVER PRODUCTION DEPLOYMENT GUIDE
+(Office LAN / VPN Local Network, Oracle Database, Active Directory LDAPS)
+From Beginner Setup to Advanced Hardening, Operations & Troubleshooting
+================================================================================
+
+Target Audience : IT Admins, DBAs, System Engineers deploying DataZen v2 on an
+                  on-premises Windows Server inside an office LAN / VPN network.
+Application     : DataZen v2 (Node.js 22 + Express 5 + Oracle Thin Mode +
+                  @kitajs/html + HTMX + Active Directory LDAPS)
+Database Schema : DZAPP (metadata owner) + DZ_RPT_READER (read-only report user)
+Total DB Objects: 27 regular tables + 3 Global Temporary Tables (GTTs) +
+                  1 migration ledger table + 1 PL/SQL package + 5 triggers +
+                  all performance/uniqueness indexes + 17 permissions +
+                  4 system roles + 4 default report categories
+Note on Secrets : Replace every <PLACEHOLDER> with real generated values.
+                  NEVER store real passwords inside Git, release zips, or docs.
+
+
+================================================================================
+TABLE OF CONTENTS
+================================================================================
+  PART 1  : Architecture Overview & Prerequisites (Office LAN / VPN)
+  PART 2  : Prepare Windows Server, Folders, Service Account & Firewall
+  PART 3  : Install Node.js 22, Oracle Client Tools & Reverse Proxy (Nginx)
+  PART 4  : Oracle Database Setup - Schemas, Users, Grants & ALL SQL Queries
+            4.1  Create Tablespaces / PDB Check
+            4.2  Create DZAPP (Metadata Schema Owner) & Privileges
+            4.3  Create DZ_RPT_READER (Sandboxed Read-Only Report User)
+            4.4  Grant Read-Only Access to Business Tables/Views
+            4.5  COMPLETE Manual SQL Reference (ALL 31 Tables, GTTs, Indexes,
+                 Constraints, Package, Triggers & Seeds matching V0001-V0021)
+            4.6  Verify All Oracle Objects Are VALID
+            4.7  Alternative (Recommended) Automated Migration via migrate.js
+  PART 5  : Active Directory (LDAPS) Setup - From Beginning to Sign-In
+            5.1  AD Prerequisites & Port Connectivity Checks
+            5.2  Create the DataZen Bind Service Account
+            5.3  Create AD Security Groups & Capture Group SIDs / DNs
+            5.4  Export Corporate Root CA Certificate & Convert to PEM
+            5.5  Enable / Verify LDAPS (TCP 636) on Domain Controllers
+            5.6  Verify LDAPS Bind & Search Before Starting DataZen
+            5.7  How DataZen AD Authentication & Role Resolution Works
+  PART 6  : Release Deployment & Production .env Configuration
+            6.1  Build & Package (or Unzip Release Bundle)
+            6.2  Generate Strong Cryptographic Secrets
+            6.3  Complete Production .env Template
+            6.4  Every Environment Variable Validation Rule (Startup Checks)
+            6.5  Bootstrap the First SYS_ADMIN AD Group Mapping
+  PART 7  : TLS Certificate, Internal Office DNS & Nginx Reverse Proxy
+            7.1  Internal Office DNS Entry (LAN + VPN Split-Tunnel)
+            7.2  Generate/Request Server TLS Certificate
+            7.3  Complete Nginx Configuration (Windows)
+            7.4  Alternative: IIS ARR Reverse Proxy Notes
+            7.5  VPN NAT / Shared Office IP Rate-Limit Tuning
+  PART 8  : Running DataZen as a Persistent Windows Service (Auto-Start)
+            8.1  Option A: PM2 + Reboot Persistence Verification
+            8.2  Option B: NSSM Native Windows Service (Recommended on Windows)
+            8.3  Windows File & Certificate ACL Hardening
+  PART 9  : Scheduled Maintenance, Retention & Automated Healthchecks
+            9.1  Windows Task Scheduler Jobs (Healthcheck & Nightly Retention)
+            9.2  Admin UI Audit Artifact Auto-Delete & Manual Date Purge
+            9.3  Maintenance Mode Operations
+  PART 10 : First Login, Post-Deploy Verification & Office Rollout Checklist
+  PART 11 : Advanced Operations (Backups, Upgrades, Key Rotation, v1 Cutover)
+            11.1 Oracle Data Pump (expdp / impdp) Backups & Restore Test
+            11.2 Zero-Surprise Upgrades & Rollback Procedure
+            11.3 Secret & Password Rotation Checklist
+            11.4 Optional: v1 (RPTAPP) -> v2 (DZAPP) Cutover Runbook
+            11.5 Load Testing & Capacity Tuning
+            11.6 Monitoring & Log Inspection (Pino JSON Logs)
+  PART 12 : Complete Troubleshooting Guide (Oracle, AD, TLS, Node, Nginx)
+
+
+================================================================================
+PART 1 : ARCHITECTURE OVERVIEW & PREREQUISITES (OFFICE LAN / VPN)
+================================================================================
+
+Office Network Traffic Flow:
+
+  [Employee PC on LAN/VPN]
+            |
+            |  HTTPS (TCP 443) -> https://datazen.corp.local
+            v
+  [Nginx / IIS Reverse Proxy on Windows Server]
+     - Terminates TLS 1.2 / 1.3
+     - Adds HSTS + nosniff
+     - Disables proxy buffering for streaming XLSX/CSV/JSON exports
+            |
+            |  HTTP (loopback only 127.0.0.1:3000)
+            v
+  [DataZen v2 Node.js Process (dist/src/server.js)]
+     - Bound to HOST=127.0.0.1 (NEVER exposed directly on LAN)
+     - Single fork process (exec_mode: "fork", instances: 1)
+     - UV_THREADPOOL_SIZE=32, --max-old-space-size=1536
+            |                                 |
+            |  LDAPS (TCP 636, TLS CA pinned) |  Oracle Net (TCP 1521 or TCPS 2484)
+            v                                 v
+  [Active Directory Domain Controllers]   [Oracle Database 19c / 21c / XE PDB]
+  dc01.corp.local, dc02.corp.local        - Pool 1: DZAPP (metadata/auth/audit)
+                                          - Pool 2: DZ_RPT_READER (read-only SQL)
+
+Minimum Server Sizing (for 50-150 office users, 3 concurrent large exports):
+  - OS      : Windows Server 2019 or Windows Server 2022 (64-bit, patched)
+  - CPU     : 4 vCPUs (8 vCPUs recommended for heavy concurrent exports)
+  - RAM     : 8 GB minimum (16 GB recommended alongside Nginx/Oracle/OS)
+  - Disk    : 100 GB SSD (OS + app + logs + execution audit Excel files)
+  - Network : Static IP on office LAN (e.g., 10.10.20.50), NTP time-synced
+              with Domain Controllers (required for Kerberos/JWT/TLS validity)
+
+Required Software & Access Before Starting:
+  - Local Administrator access on the Windows Server
+  - Node.js 22.x LTS (64-bit)
+  - Oracle Database 19c / 21c / 23ai / XE running and reachable (with SYSDBA
+    access for initial schema creation)
+  - SQL*Plus or SQLcl (or Oracle SQL Developer) for running DBA SQL
+  - Active Directory administrator help to create:
+      * 1 bind service account (standard domain user, NOT Domain Admin)
+      * 4 AD security groups (SysAdmins, ReportAdmins, Users, Auditors)
+      * Exported Root/Issuing CA certificate in Base-64 format
+  - Corporate Internal CA (AD CS) or internal TLS cert for datazen.corp.local
+  - Nginx for Windows (stable) OR IIS with URL Rewrite + ARR 3.0
+  - Optional: OpenSSL for Windows (to inspect/convert certificates)
+  - Optional: NSSM (Non-Sucking Service Manager) OR PM2 Windows service wrapper
+
+Required Firewall Ports:
+  INBOUND to Windows Server (DataZen host):
+    - TCP 443 : Allow from Office LAN subnets + VPN client subnets
+    - TCP 80  : Optional redirect-only (301 -> https://datazen.corp.local)
+    - TCP 3000: BLOCK externally (DataZen binds to 127.0.0.1 only)
+  OUTBOUND from Windows Server (DataZen host):
+    - TCP 636  : To AD Domain Controllers (dc01, dc02) for LDAPS
+    - TCP 1521 : To Oracle Database Server (or TCPS 2484 if Oracle TLS enabled)
+    - TCP 53   : To Internal DNS servers (TCP/UDP)
+    - UDP 123  : To Internal NTP server (clock drift must stay < 60 seconds)
+
+
+================================================================================
+PART 2 : PREPARE WINDOWS SERVER, FOLDERS, SERVICE ACCOUNT & FIREWALL
+================================================================================
+
+Step 2.1 - Verify System Time & Hostname
+  Open PowerShell as Administrator:
+    hostname
+    tzutil /g
+    w32tm /query /status
+
+  Ensure time is synchronized with your domain NTP source:
+    w32tm /resync
+
+Step 2.2 - Create Production Directory Structure
+  Keep config, certificates, app binaries, and logs SEPARATE so upgrades never
+  overwrite .env or logs:
+
+    New-Item -ItemType Directory -Force -Path `
+      "C:\DataZen\app", `
+      "C:\DataZen\config", `
+      "C:\DataZen\certs", `
+      "C:\DataZen\logs", `
+      "C:\DataZen\logs\audit-artifacts", `
+      "C:\DataZen\backups", `
+      "C:\nginx\certs"
+
+  Final Layout:
+    C:\DataZen\app\                  -> Application bundle (dist/, public/,
+                                        database/, deploy/, node_modules/)
+    C:\DataZen\config\.env           -> Production secrets & settings
+    C:\DataZen\config\corp-root-ca.pem -> AD Enterprise Root/Issuing CA chain
+    C:\DataZen\logs\                 -> Node/PM2/service logs
+    C:\DataZen\logs\audit-artifacts\ -> Execution Input/Output .xlsx audit files
+    C:\DataZen\backups\              -> Local backup staging
+    C:\nginx\certs\                  -> Server HTTPS cert (.crt) & key (.key)
+
+Step 2.3 - Create Dedicated Low-Privilege Windows/AD Service Account
+  Ask AD admin to create domain account: CORP\svc_datazen (standard user).
+  On the DataZen Windows Server:
+    - Do NOT add CORP\svc_datazen to local Administrators.
+    - Grant "Log on as a service" (SeServiceLogonRight) via secpol.msc ->
+      Local Policies -> User Rights Assignment -> Log on as a service.
+    - Grant "Deny log on locally" (SeDenyInteractiveLogonRight) and
+      "Deny log on through Remote Desktop Services" so the account cannot
+      be used interactively.
+
+Step 2.4 - Configure Windows Defender Firewall
+  Run in elevated PowerShell (replace subnet with your office LAN/VPN ranges):
+
+    # Allow HTTPS from office LAN & VPN subnets only
+    New-NetFirewallRule -DisplayName "DataZen HTTPS (Office LAN)" `
+      -Direction Inbound -Protocol TCP -LocalPort 443 `
+      -RemoteAddress 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16 `
+      -Action Allow
+
+    # Allow HTTP only if using port 80 -> 443 redirect
+    New-NetFirewallRule -DisplayName "DataZen HTTP Redirect (Office LAN)" `
+      -Direction Inbound -Protocol TCP -LocalPort 80 `
+      -RemoteAddress 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16 `
+      -Action Allow
+
+    # Explicitly block direct inbound access to Node port 3000
+    New-NetFirewallRule -DisplayName "Block DataZen Internal Port 3000" `
+      -Direction Inbound -Protocol TCP -LocalPort 3000 -Action Block
+
+  Note: Never add broad antivirus exclusions on C:\DataZen\logs.
+
+
+================================================================================
+PART 3 : INSTALL NODE.JS 22, ORACLE TOOLS & NGINX
+================================================================================
+
+Step 3.1 - Install Node.js 22.x LTS
+  Download the Windows x64 MSI from https://nodejs.org (v22.x LTS) and install
+  to default path (C:\Program Files\nodejs\).
+  Verify in a NEW PowerShell window:
+    node -v
+    npm -v
+  Expected: v22.x.x or newer.
+
+  Optional check: verify "C:\Program Files\nodejs" is in Machine PATH so the
+  service account and Task Scheduler jobs can find node.exe.
+
+Step 3.2 - Oracle Instant Client? (NOT Required)
+  DataZen v2 uses node-oracledb THIN MODE (ORACLE_CLIENT_MODE=thin).
+  No Oracle Instant Client DLLs are required on the Windows Server.
+  You only need SQL*Plus / SQLcl / SQL Developer on your DBA workstation (or
+  directly on the Oracle DB server) to run the initial DBA SQL statements.
+
+  Test network connectivity from DataZen server to Oracle DB listener:
+    Test-NetConnection -ComputerName <oracle_host> -Port 1521
+  Expected: TcpTestSucceeded : True
+
+Step 3.3 - Install Nginx for Windows (Reverse Proxy)
+  1. Download Nginx stable for Windows zip (nginx.org/en/download.html).
+  2. Extract to C:\nginx\ (so C:\nginx\nginx.exe exists).
+  3. Do NOT start Nginx until TLS certificates and config are ready (Part 7).
+  (If using IIS ARR instead of Nginx, see Section 7.4.)
+
+
+================================================================================
+PART 4 : ORACLE DATABASE SETUP - SCHEMAS, USERS, GRANTS & ALL SQL QUERIES
+================================================================================
+
+IMPORTANT:
+  Choose ONE of two methods for creating DZAPP tables:
+    - METHOD A (Recommended): Run Sections 4.1-4.4 as SYSDBA, then let
+      DataZen run `node dist\database\migrate.js` (Section 4.7). This applies
+      V0001-V0021 + S0001 + S0003 AND populates DZ_SCHEMA_MIGRATIONS cleanly.
+    - METHOD B (DBA Manual SQL): Run Sections 4.1-4.4 as SYSDBA, then run
+      Section 4.5 as DZAPP in SQL*Plus / SQLcl / SQL Developer. (Section 4.5
+      contains EVERY table, index, GTT, constraint, package, trigger, and seed
+      row across the entire project.)
+
+  Do NOT mix Method B without recording checksums in DZ_SCHEMA_MIGRATIONS if
+  you later plan to run automated migrations. Most DBAs prefer Method A so
+  future upgrades stay automatic.
+
+--------------------------------------------------------------------------------
+4.1 Connect to the Target PDB as SYSDBA
+--------------------------------------------------------------------------------
+
+On your Oracle server or DBA machine:
+  sqlplus sys/<SYS_PASSWORD>@<ORACLE_HOST>:1521/<PDB_SERVICE> as sysdba
+
+Confirm you are connected to the PLUGGABLE DATABASE (NOT CDB$ROOT!):
+  SHOW CON_NAME;
+  -- Example valid output: ORCLPDB1  or  XEPDB1
+  -- If it shows CDB$ROOT, switch first:
+  --   ALTER SESSION SET CONTAINER = ORCLPDB1;
+
+Check existing tablespaces and character set:
+  SELECT TABLESPACE_NAME, STATUS FROM DBA_TABLESPACES ORDER BY 1;
+  SELECT PARAMETER, VALUE FROM NLS_DATABASE_PARAMETERS
+   WHERE PARAMETER IN ('NLS_CHARACTERSET', 'NLS_NCHAR_CHARACTERSET');
+  -- Recommended character set: AL32UTF8
+
+Optional (Best Practice for Production): Create dedicated tablespaces for
+DataZen metadata instead of sharing USERS:
+
+  CREATE TABLESPACE DZ_DATA
+    DATAFILE SIZE 500M AUTOEXTEND ON NEXT 250M MAXSIZE 20G
+    EXTENT MANAGEMENT LOCAL AUTOALLOCATE
+    SEGMENT SPACE MANAGEMENT AUTO;
+
+  CREATE TEMPORARY TABLESPACE DZ_TEMP
+    TEMPFILE SIZE 1G AUTOEXTEND ON NEXT 500M MAXSIZE 20G;
+
+  (If using default USERS and TEMP tablespaces, replace DZ_DATA -> USERS and
+   DZ_TEMP -> TEMP in Section 4.2 and 4.3 below.)
+
+--------------------------------------------------------------------------------
+4.2 Create DZAPP Schema Owner & Required Privileges
+--------------------------------------------------------------------------------
+
+Run as SYSDBA inside the target PDB:
+
+  -- Create dedicated DataZen metadata owner schema
+  CREATE USER DZAPP IDENTIFIED BY "<STRONG_DZAPP_PASSWORD_MIN_16_CHARS>"
+    DEFAULT TABLESPACE DZ_DATA
+    TEMPORARY TABLESPACE DZ_TEMP
+    QUOTA UNLIMITED ON DZ_DATA;
+
+  -- Minimum privileges for migrations, tables, views, triggers, packages & GTTs
+  GRANT CREATE SESSION TO DZAPP;
+  GRANT CREATE TABLE TO DZAPP;
+  GRANT CREATE VIEW TO DZAPP;
+  GRANT CREATE SEQUENCE TO DZAPP;
+  GRANT CREATE TRIGGER TO DZAPP;
+  GRANT CREATE PROCEDURE TO DZAPP;
+  GRANT CREATE SYNONYM TO DZAPP;
+
+  -- Recommended (eliminates sentinel-row lock fallback warning in migrate.js):
+  GRANT EXECUTE ON SYS.DBMS_LOCK TO DZAPP;
+
+  -- Optional password-expiry protection for service schema (adjust to org policy):
+  CREATE PROFILE DZ_APP_PROFILE LIMIT
+    FAILED_LOGIN_ATTEMPTS 10
+    PASSWORD_LIFE_TIME UNLIMITED
+    PASSWORD_LOCK_TIME 1/24
+    IDLE_TIME UNLIMITED;
+  ALTER USER DZAPP PROFILE DZ_APP_PROFILE;
+
+SECURITY WARNING:
+  NEVER grant DBA, RESOURCE, SELECT ANY TABLE, INSERT ANY TABLE,
+  UPDATE ANY TABLE, DELETE ANY TABLE, or UNLIMITED TABLESPACE to DZAPP.
+
+--------------------------------------------------------------------------------
+4.3 Create DZ_RPT_READER (Sandboxed Read-Only Report Execution User)
+--------------------------------------------------------------------------------
+
+WHY THIS MATTERS:
+  DataZen runs ALL user report executions, SQL Describe, SQL/Visual previews,
+  Browse Data samples, Dashboard cards, and XLSX/CSV/JSON exports on a separate
+  connection pool using ORACLE_REPORT_USER (DZ_RPT_READER).
+  DZ_RPT_READER CANNOT read DZ_USERS, DZ_USER_SESSIONS, DZ_AUDIT_EVENTS, or
+  any other DataZen metadata table, even if an attacker somehow bypassed the
+  SQL sandbox validator.
+
+Run as SYSDBA inside the target PDB:
+
+  CREATE USER DZ_RPT_READER IDENTIFIED BY "<STRONG_RPT_READER_PASSWORD_MIN_16_CHARS>"
+    DEFAULT TABLESPACE DZ_DATA
+    TEMPORARY TABLESPACE DZ_TEMP
+    QUOTA 0 ON DZ_DATA;
+
+  GRANT CREATE SESSION TO DZ_RPT_READER;
+  GRANT CREATE SYNONYM TO DZ_RPT_READER; -- Or create synonyms as SYSDBA below
+
+  -- Optional: Resource Manager consumer group / profile to bound runaway SQL
+  CREATE PROFILE DZ_RPT_READER_PROFILE LIMIT
+    FAILED_LOGIN_ATTEMPTS 10
+    PASSWORD_LIFE_TIME UNLIMITED
+    PASSWORD_LOCK_TIME 1/24
+    SESSIONS_PER_USER 30
+    CPU_PER_CALL UNLIMITED;
+  ALTER USER DZ_RPT_READER PROFILE DZ_RPT_READER_PROFILE;
+
+  -- NOTE: DZ_TMP_* GTT grants MUST be run AFTER creating the tables (below)!
+  -- Save these commands to run right after Step 4.5 or 4.7 finishes:
+  --
+  --   GRANT SELECT, INSERT, DELETE ON DZAPP.DZ_TMP_TEXT   TO DZ_RPT_READER;
+  --   GRANT SELECT, INSERT, DELETE ON DZAPP.DZ_TMP_NUMBER TO DZ_RPT_READER;
+  --   GRANT SELECT, INSERT, DELETE ON DZAPP.DZ_TMP_DATE   TO DZ_RPT_READER;
+  --   CREATE OR REPLACE SYNONYM DZ_RPT_READER.DZ_TMP_TEXT   FOR DZAPP.DZ_TMP_TEXT;
+  --   CREATE OR REPLACE SYNONYM DZ_RPT_READER.DZ_TMP_NUMBER FOR DZAPP.DZ_TMP_NUMBER;
+  --   CREATE OR REPLACE SYNONYM DZ_RPT_READER.DZ_TMP_DATE   FOR DZAPP.DZ_TMP_DATE;
+
+SECURITY WARNING:
+  NEVER grant SELECT on any DZAPP.DZ_* metadata table (except the 3 session-
+  private GTTs DZ_TMP_TEXT, DZ_TMP_NUMBER, DZ_TMP_DATE) to DZ_RPT_READER.
+  NEVER grant EXECUTE on UTL_HTTP, UTL_FILE, UTL_TCP, UTL_SMTP, DBMS_SQL,
+  DBMS_LOCK, DBMS_SESSION, DBMS_METADATA, DBMS_LDAP, or DBMS_XMLGEN.
+
+--------------------------------------------------------------------------------
+4.4 Grant Read-Only Access to Business Reporting Views / Tables
+--------------------------------------------------------------------------------
+
+Replace RPTAPP and the object names below with your actual business schema
+and approved reporting views/tables. Grant SELECT to BOTH:
+  - DZAPP         (so Admin Data Sources introspection can list/describe columns)
+  - DZ_RPT_READER (so report execution/previews/exports can query the data)
+
+Example (run as SYSDBA or schema owner):
+
+  GRANT SELECT ON RPTAPP.GENMST_CUSTOMER      TO DZAPP;
+  GRANT SELECT ON RPTAPP.GEN_PROP_INFORMATION TO DZAPP;
+
+  GRANT SELECT ON RPTAPP.GENMST_CUSTOMER      TO DZ_RPT_READER;
+  GRANT SELECT ON RPTAPP.GEN_PROP_INFORMATION TO DZ_RPT_READER;
+
+Tip: Create dedicated flattened reporting views (e.g., V_DZ_CUSTOMERS) in the
+business schema so sensitive raw columns (bank numbers, passwords, PII) are
+never even granted to DZAPP or DZ_RPT_READER.
+
+--------------------------------------------------------------------------------
+4.5 COMPLETE Manual SQL Reference (ALL Tables, GTTs, Indexes, Package,
+    Triggers & Seeds - Final Consolidated State of V0001 through V0021)
+--------------------------------------------------------------------------------
+
+Skip this section if you are using Method A (`node dist\database\migrate.js`).
+If running manually (Method B), connect as DZAPP:
+  sqlplus DZAPP/"<STRONG_DZAPP_PASSWORD>"@<ORACLE_HOST>:1521/<PDB_SERVICE>
+
+And run the complete SQL below in order:
+
+-- [1] Migration Ledger Table (used by migrate.js)
+CREATE TABLE DZ_SCHEMA_MIGRATIONS (
+  FILENAME    VARCHAR2(256) PRIMARY KEY,
+  CHECKSUM    VARCHAR2(64)  NOT NULL,
+  APPLIED_AT  TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL
+);
+
+MERGE INTO DZ_SCHEMA_MIGRATIONS m
+USING (SELECT '__LOCK__' AS FILENAME, '0' AS CHECKSUM FROM DUAL) s
+ON (m.FILENAME = s.FILENAME)
+WHEN NOT MATCHED THEN INSERT (FILENAME, CHECKSUM) VALUES (s.FILENAME, s.CHECKSUM);
+
+-- [2] Identity & RBAC Tables (V0001 + V0016)
+CREATE TABLE DZ_USERS (
+  USER_ID                RAW(16)         NOT NULL,
+  AD_OBJECT_GUID         VARCHAR2(36)    NOT NULL,
+  AD_OBJECT_SID          VARCHAR2(184)   NOT NULL,
+  AD_DISTINGUISHED_NAME  VARCHAR2(1024)  NOT NULL,
+  SAM_ACCOUNT_NAME       VARCHAR2(256)   NOT NULL,
+  USER_PRINCIPAL_NAME    VARCHAR2(256),
+  DISPLAY_NAME           VARCHAR2(256)   NOT NULL,
+  EMAIL                  VARCHAR2(320),
+  DEPARTMENT             VARCHAR2(256),
+  TITLE                  VARCHAR2(256),
+  AUTH_SOURCE            VARCHAR2(16)    DEFAULT 'AD' NOT NULL,
+  APP_ENABLED            CHAR(1)         DEFAULT 'Y'  NOT NULL,
+  APP_DISABLED_REASON    VARCHAR2(512),
+  DIRECTORY_DISABLED     CHAR(1),
+  PERMISSION_EPOCH       NUMBER(19)      DEFAULT 1    NOT NULL,
+  LAST_DIRECTORY_SYNC_AT TIMESTAMP(6) WITH TIME ZONE,
+  LAST_LOGIN_AT          TIMESTAMP(6) WITH TIME ZONE,
+  CREATED_AT             TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  UPDATED_AT             TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  CONSTRAINT DZ_USERS_PK         PRIMARY KEY (USER_ID),
+  CONSTRAINT DZ_USERS_GUID_UK    UNIQUE (AD_OBJECT_GUID),
+  CONSTRAINT DZ_USERS_SID_UK     UNIQUE (AD_OBJECT_SID),
+  CONSTRAINT DZ_USERS_ENABLED_CK CHECK (APP_ENABLED IN ('Y','N')),
+  CONSTRAINT DZ_USERS_SOURCE_CK  CHECK (AUTH_SOURCE = 'AD')
+);
+CREATE UNIQUE INDEX DZ_USERS_SAM_UK ON DZ_USERS (UPPER(SAM_ACCOUNT_NAME));
+CREATE INDEX DZ_USERS_DISPLAY_IX ON DZ_USERS (UPPER(DISPLAY_NAME));
+
+CREATE TABLE DZ_ROLES (
+  ROLE_ID      RAW(16)       NOT NULL,
+  ROLE_CODE    VARCHAR2(64)  NOT NULL,
+  ROLE_NAME    VARCHAR2(128) NOT NULL,
+  DESCRIPTION  VARCHAR2(512),
+  IS_SYSTEM    CHAR(1) DEFAULT 'N' NOT NULL,
+  IS_ACTIVE    CHAR(1) DEFAULT 'Y' NOT NULL,
+  CREATED_AT   TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  CONSTRAINT DZ_ROLES_PK        PRIMARY KEY (ROLE_ID),
+  CONSTRAINT DZ_ROLES_CODE_UK   UNIQUE (ROLE_CODE),
+  CONSTRAINT DZ_ROLES_SYSTEM_CK CHECK (IS_SYSTEM IN ('Y','N')),
+  CONSTRAINT DZ_ROLES_ACTIVE_CK CHECK (IS_ACTIVE IN ('Y','N'))
+);
+
+CREATE TABLE DZ_PERMISSIONS (
+  PERMISSION_ID    RAW(16)       NOT NULL,
+  PERMISSION_CODE  VARCHAR2(64)  NOT NULL,
+  DESCRIPTION      VARCHAR2(256) NOT NULL,
+  CATEGORY         VARCHAR2(32)  NOT NULL,
+  CONSTRAINT DZ_PERMISSIONS_PK      PRIMARY KEY (PERMISSION_ID),
+  CONSTRAINT DZ_PERMISSIONS_CODE_UK UNIQUE (PERMISSION_CODE)
+);
+
+CREATE TABLE DZ_ROLE_PERMISSIONS (
+  ROLE_ID        RAW(16) NOT NULL,
+  PERMISSION_ID  RAW(16) NOT NULL,
+  CONSTRAINT DZ_ROLE_PERMISSIONS_PK PRIMARY KEY (ROLE_ID, PERMISSION_ID),
+  CONSTRAINT DZ_RP_ROLE_FK FOREIGN KEY (ROLE_ID) REFERENCES DZ_ROLES (ROLE_ID),
+  CONSTRAINT DZ_RP_PERM_FK FOREIGN KEY (PERMISSION_ID) REFERENCES DZ_PERMISSIONS (PERMISSION_ID)
+);
+
+CREATE TABLE DZ_USER_ROLE_OVERRIDES (
+  OVERRIDE_ID  RAW(16)      NOT NULL,
+  USER_ID      RAW(16)      NOT NULL,
+  ROLE_ID      RAW(16)      NOT NULL,
+  EFFECT       VARCHAR2(5)  NOT NULL,
+  REASON       VARCHAR2(512),
+  CREATED_BY   RAW(16),
+  CREATED_AT   TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  CONSTRAINT DZ_URO_PK        PRIMARY KEY (OVERRIDE_ID),
+  CONSTRAINT DZ_URO_UK        UNIQUE (USER_ID, ROLE_ID),
+  CONSTRAINT DZ_URO_EFFECT_CK CHECK (EFFECT IN ('GRANT','DENY')),
+  CONSTRAINT DZ_URO_USER_FK   FOREIGN KEY (USER_ID) REFERENCES DZ_USERS (USER_ID),
+  CONSTRAINT DZ_URO_ROLE_FK   FOREIGN KEY (ROLE_ID) REFERENCES DZ_ROLES (ROLE_ID)
+);
+
+CREATE TABLE DZ_AD_GROUP_ROLE_MAPPINGS (
+  MAPPING_ID     RAW(16)        NOT NULL,
+  AD_GROUP_SID   VARCHAR2(184)  NOT NULL,
+  AD_GROUP_DN    VARCHAR2(1024),
+  AD_GROUP_NAME  VARCHAR2(256)  NOT NULL,
+  ROLE_ID        RAW(16)        NOT NULL,
+  IS_ACTIVE      CHAR(1) DEFAULT 'Y' NOT NULL,
+  NOTES          VARCHAR2(512),
+  CREATED_BY     RAW(16),
+  CREATED_AT     TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  CONSTRAINT DZ_AGRM_PK        PRIMARY KEY (MAPPING_ID),
+  CONSTRAINT DZ_AGRM_UK        UNIQUE (AD_GROUP_SID, ROLE_ID),
+  CONSTRAINT DZ_AGRM_ACTIVE_CK CHECK (IS_ACTIVE IN ('Y','N')),
+  CONSTRAINT DZ_AGRM_ROLE_FK   FOREIGN KEY (ROLE_ID) REFERENCES DZ_ROLES (ROLE_ID)
+);
+CREATE INDEX DZ_AGRM_SID_IX ON DZ_AD_GROUP_ROLE_MAPPINGS (AD_GROUP_SID, IS_ACTIVE);
+
+CREATE TABLE DZ_USER_SESSIONS (
+  SESSION_ID           RAW(16)      NOT NULL,
+  USER_ID              RAW(16)      NOT NULL,
+  REFRESH_HASH         VARCHAR2(64) NOT NULL,
+  ROTATED_FROM         RAW(16),
+  AD_GROUPS_JSON       CLOB,
+  PERMISSIONS_JSON     CLOB,
+  PERMISSION_EPOCH     NUMBER(19) DEFAULT 1 NOT NULL,
+  IP_ADDRESS           VARCHAR2(64),
+  USER_AGENT           VARCHAR2(512 CHAR),
+  CREATED_AT           TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  LAST_SEEN_AT         TIMESTAMP(6) WITH TIME ZONE,
+  EXPIRES_AT           TIMESTAMP(6) WITH TIME ZONE NOT NULL,
+  ABSOLUTE_EXPIRES_AT  TIMESTAMP(6) WITH TIME ZONE NOT NULL,
+  REVOKED_AT           TIMESTAMP(6) WITH TIME ZONE,
+  REVOKED_REASON       VARCHAR2(128),
+  CONSTRAINT DZ_SESS_PK             PRIMARY KEY (SESSION_ID),
+  CONSTRAINT DZ_SESS_USER_FK        FOREIGN KEY (USER_ID) REFERENCES DZ_USERS (USER_ID),
+  CONSTRAINT DZ_SESS_GROUPS_JSON_CK CHECK (AD_GROUPS_JSON IS JSON),
+  CONSTRAINT DZ_SESS_PERMS_JSON_CK  CHECK (PERMISSIONS_JSON IS JSON)
+);
+CREATE INDEX DZ_SESS_USER_IX ON DZ_USER_SESSIONS (USER_ID, EXPIRES_AT);
+CREATE UNIQUE INDEX DZ_SESS_REFRESH_IX ON DZ_USER_SESSIONS (REFRESH_HASH);
+
+CREATE TABLE DZ_LOGIN_ATTEMPTS (
+  ATTEMPT_ID       RAW(16)            NOT NULL,
+  SAM_ACCOUNT_NAME VARCHAR2(256 CHAR) NOT NULL,
+  IP_ADDRESS       VARCHAR2(64)       NOT NULL,
+  OUTCOME          VARCHAR2(32)       NOT NULL,
+  AD_SUB_CODE      VARCHAR2(16),
+  REQUEST_ID       VARCHAR2(64),
+  OCCURRED_AT      TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  CONSTRAINT DZ_LA_PK PRIMARY KEY (ATTEMPT_ID)
+);
+CREATE INDEX DZ_LA_SAM_TIME_IX ON DZ_LOGIN_ATTEMPTS (UPPER(SAM_ACCOUNT_NAME), OCCURRED_AT);
+
+CREATE TABLE DZ_CONSUMED_DOWNLOAD_TOKENS (
+  JTI         VARCHAR2(64) NOT NULL,
+  EXPIRES_AT  TIMESTAMP(6) WITH TIME ZONE NOT NULL,
+  CONSUMED_AT TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  CONSTRAINT DZ_CDT_PK PRIMARY KEY (JTI)
+);
+CREATE INDEX DZ_CDT_EXPIRES_IX ON DZ_CONSUMED_DOWNLOAD_TOKENS (EXPIRES_AT);
+
+-- [3] Data Sources (V0002)
+CREATE TABLE DZ_DATA_SOURCES (
+  SOURCE_ID          RAW(16)        NOT NULL,
+  ORACLE_OWNER       VARCHAR2(128)  NOT NULL,
+  ORACLE_NAME        VARCHAR2(128)  NOT NULL,
+  OBJECT_TYPE        VARCHAR2(32)   NOT NULL,
+  DISPLAY_NAME       VARCHAR2(256)  NOT NULL,
+  DESCRIPTION        VARCHAR2(512),
+  IS_ACTIVE          CHAR(1) DEFAULT 'Y' NOT NULL,
+  LAST_INTROSPECT_AT TIMESTAMP(6) WITH TIME ZONE,
+  CREATED_BY         VARCHAR2(256),
+  CREATED_AT         TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  CONSTRAINT DZ_DS_PK        PRIMARY KEY (SOURCE_ID),
+  CONSTRAINT DZ_DS_OBJ_UK    UNIQUE (ORACLE_OWNER, ORACLE_NAME),
+  CONSTRAINT DZ_DS_ACTIVE_CK CHECK (IS_ACTIVE IN ('Y','N'))
+);
+
+CREATE TABLE DZ_DATA_SOURCE_COLUMNS (
+  DS_COLUMN_ID       RAW(16)        NOT NULL,
+  SOURCE_ID          RAW(16)        NOT NULL,
+  COLUMN_NAME        VARCHAR2(128)  NOT NULL,
+  ORACLE_DATA_TYPE   VARCHAR2(128)  NOT NULL,
+  DATAX_DATA_TYPE    VARCHAR2(16)   NOT NULL,
+  DATA_LENGTH        NUMBER(10),
+  DATA_PRECISION     NUMBER(10),
+  DATA_SCALE         NUMBER(10),
+  IS_NULLABLE        CHAR(1) DEFAULT 'Y' NOT NULL,
+  COLUMN_ORDER       NUMBER(10)     NOT NULL,
+  CONSTRAINT DZ_DSC_PK      PRIMARY KEY (DS_COLUMN_ID),
+  CONSTRAINT DZ_DSC_UK      UNIQUE (SOURCE_ID, COLUMN_NAME),
+  CONSTRAINT DZ_DSC_SRC_FK  FOREIGN KEY (SOURCE_ID) REFERENCES DZ_DATA_SOURCES (SOURCE_ID) ON DELETE CASCADE,
+  CONSTRAINT DZ_DSC_DT_CK   CHECK (DATAX_DATA_TYPE IN ('TEXT','NUMBER','DATE','CLOB')),
+  CONSTRAINT DZ_DSC_NULL_CK CHECK (IS_NULLABLE IN ('Y','N'))
+);
+
+-- [4] Report Categories, Reports & Versions (V0003 + V0012 + V0015 + V0018)
+CREATE TABLE DZ_REPORT_CATEGORIES (
+  CATEGORY_ID    RAW(16)       NOT NULL,
+  CATEGORY_CODE  VARCHAR2(64)  NOT NULL,
+  CATEGORY_NAME  VARCHAR2(128) NOT NULL,
+  DISPLAY_ORDER  NUMBER(10) DEFAULT 0 NOT NULL,
+  CONSTRAINT DZ_RC_PK      PRIMARY KEY (CATEGORY_ID),
+  CONSTRAINT DZ_RC_CODE_UK UNIQUE (CATEGORY_CODE)
+);
+
+CREATE TABLE DZ_REPORTS (
+  REPORT_ID              RAW(16)       NOT NULL,
+  REPORT_CODE            VARCHAR2(64)  NOT NULL,
+  REPORT_NAME            VARCHAR2(256) NOT NULL,
+  DESCRIPTION            VARCHAR2(1024),
+  CATEGORY_ID            RAW(16),
+  OWNER_USER_ID          RAW(16)       NOT NULL,
+  CURRENT_VERSION_ID     RAW(16),
+  IS_ARCHIVED            CHAR(1)      DEFAULT 'N'    NOT NULL,
+  ALLOWED_EXPORTS        VARCHAR2(64) DEFAULT 'xlsx' NOT NULL,
+  ALLOWED_VISUALIZATIONS VARCHAR2(64) DEFAULT 'NONE' NOT NULL,
+  IS_RESTRICTED          CHAR(1)      DEFAULT 'Y'    NOT NULL,
+  CREATED_BY             VARCHAR2(256),
+  CREATED_AT             TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  UPDATED_AT             TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  CONSTRAINT DZ_RPT_PK                 PRIMARY KEY (REPORT_ID),
+  CONSTRAINT DZ_RPT_CODE_UK            UNIQUE (REPORT_CODE),
+  CONSTRAINT DZ_RPT_CAT_FK             FOREIGN KEY (CATEGORY_ID) REFERENCES DZ_REPORT_CATEGORIES (CATEGORY_ID),
+  CONSTRAINT DZ_RPT_OWNER_FK           FOREIGN KEY (OWNER_USER_ID) REFERENCES DZ_USERS (USER_ID),
+  CONSTRAINT DZ_RPT_ARCH_CK            CHECK (IS_ARCHIVED IN ('Y','N')),
+  CONSTRAINT CHK_DZ_REPORTS_RESTRICTED CHECK (IS_RESTRICTED IN ('Y','N'))
+);
+CREATE INDEX DZ_RPT_NAME_IX ON DZ_REPORTS (UPPER(REPORT_NAME));
+
+CREATE TABLE DZ_REPORT_VERSIONS (
+  VERSION_ID             RAW(16)       NOT NULL,
+  REPORT_ID              RAW(16)       NOT NULL,
+  VERSION_NUMBER         NUMBER(10)    NOT NULL,
+  STATUS                 VARCHAR2(16)  NOT NULL,
+  REPORT_MODE            VARCHAR2(16)  NOT NULL,
+  SQL_MODE               VARCHAR2(16),
+  SQL_TEXT               CLOB,
+  VISUAL_DEFINITION_JSON CLOB,
+  DEFAULT_SORT_JSON      CLOB,
+  ROW_LIMIT              NUMBER(10) DEFAULT 10000 NOT NULL,
+  TIMEOUT_SECONDS        NUMBER(10) DEFAULT 120 NOT NULL,
+  DEFINITION_HASH        VARCHAR2(64),
+  PUBLISHED_BY           VARCHAR2(256),
+  PUBLISHED_AT           TIMESTAMP(6) WITH TIME ZONE,
+  CREATED_BY             VARCHAR2(256),
+  CREATED_AT             TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  CONSTRAINT DZ_RV_PK         PRIMARY KEY (VERSION_ID),
+  CONSTRAINT DZ_RV_NUM_UK     UNIQUE (REPORT_ID, VERSION_NUMBER),
+  CONSTRAINT DZ_RV_RPT_FK     FOREIGN KEY (REPORT_ID) REFERENCES DZ_REPORTS (REPORT_ID),
+  CONSTRAINT DZ_RV_STATUS_CK  CHECK (STATUS IN ('DRAFT','TESTING','PUBLISHED','SUPERSEDED','ARCHIVED')),
+  CONSTRAINT DZ_RV_MODE_CK    CHECK (REPORT_MODE IN ('VISUAL','SQL')),
+  CONSTRAINT DZ_RV_SQLMODE_CK CHECK (SQL_MODE IS NULL OR SQL_MODE IN ('WRAP','PLACEHOLDER'))
+);
+CREATE UNIQUE INDEX DZ_RV_ONE_PUBLISHED_UK
+  ON DZ_REPORT_VERSIONS (CASE WHEN STATUS = 'PUBLISHED' THEN REPORT_ID END);
+CREATE UNIQUE INDEX DZ_RV_ONE_DRAFT_UK
+  ON DZ_REPORT_VERSIONS (CASE WHEN STATUS = 'DRAFT' THEN REPORT_ID END);
+CREATE INDEX DZ_RV_RPT_STATUS_IX ON DZ_REPORT_VERSIONS (REPORT_ID, STATUS);
+
+-- [5] Report Version Metadata Details (V0004 + V0019)
+CREATE TABLE DZ_REPORT_COLUMNS (
+  COLUMN_ID         RAW(16)       NOT NULL,
+  VERSION_ID        RAW(16)       NOT NULL,
+  COLUMN_KEY        VARCHAR2(128) NOT NULL,
+  RESULT_ALIAS      VARCHAR2(128) NOT NULL,
+  SOURCE_EXPRESSION VARCHAR2(512) NOT NULL,
+  DISPLAY_LABEL     VARCHAR2(128) NOT NULL,
+  DATAX_DATA_TYPE   VARCHAR2(16)  NOT NULL,
+  FORMAT_MASK       VARCHAR2(64),
+  IS_SELECTABLE     CHAR(1) DEFAULT 'Y' NOT NULL,
+  IS_DEFAULT_OUTPUT CHAR(1) DEFAULT 'Y' NOT NULL,
+  IS_SORTABLE       CHAR(1) DEFAULT 'Y' NOT NULL,
+  IS_SENSITIVE      CHAR(1) DEFAULT 'N' NOT NULL,
+  DISPLAY_ORDER     NUMBER(10)    NOT NULL,
+  CONSTRAINT DZ_RCOL_PK     PRIMARY KEY (COLUMN_ID),
+  CONSTRAINT DZ_RCOL_UK     UNIQUE (VERSION_ID, COLUMN_KEY),
+  CONSTRAINT DZ_RCOL_VER_FK FOREIGN KEY (VERSION_ID) REFERENCES DZ_REPORT_VERSIONS (VERSION_ID) ON DELETE CASCADE
+);
+
+CREATE TABLE DZ_REPORT_FILTER_FIELDS (
+  FILTER_FIELD_ID        RAW(16)       NOT NULL,
+  VERSION_ID             RAW(16)       NOT NULL,
+  FIELD_KEY              VARCHAR2(128) NOT NULL,
+  SOURCE_COLUMN_KEY      VARCHAR2(128),
+  DISPLAY_LABEL          VARCHAR2(128) NOT NULL,
+  EXPRESSION             VARCHAR2(512) NOT NULL,
+  DATAX_DATA_TYPE        VARCHAR2(16)  NOT NULL,
+  IS_CASE_INSENSITIVE    CHAR(1) DEFAULT 'N' NOT NULL,
+  IS_LARGE_INPUT_ENABLED CHAR(1) DEFAULT 'N' NOT NULL,
+  IS_SENSITIVE           CHAR(1) DEFAULT 'N' NOT NULL,
+  VALUE_SOURCE           VARCHAR2(16) DEFAULT 'NONE' NOT NULL,
+  STATIC_VALUES_JSON     CLOB,
+  DISPLAY_ORDER          NUMBER(10)    NOT NULL,
+  CONSTRAINT DZ_RFF_PK            PRIMARY KEY (FILTER_FIELD_ID),
+  CONSTRAINT DZ_RFF_UK            UNIQUE (VERSION_ID, FIELD_KEY),
+  CONSTRAINT DZ_RFF_VER_FK        FOREIGN KEY (VERSION_ID) REFERENCES DZ_REPORT_VERSIONS (VERSION_ID) ON DELETE CASCADE,
+  CONSTRAINT CHK_DZ_RFF_SENSITIVE CHECK (IS_SENSITIVE IN ('Y','N'))
+);
+
+CREATE TABLE DZ_REPORT_FILTER_OPERATORS (
+  FILTER_FIELD_ID RAW(16)      NOT NULL,
+  OPERATOR_CODE   VARCHAR2(32) NOT NULL,
+  CONSTRAINT DZ_RFO_PK    PRIMARY KEY (FILTER_FIELD_ID, OPERATOR_CODE),
+  CONSTRAINT DZ_RFO_FF_FK FOREIGN KEY (FILTER_FIELD_ID) REFERENCES DZ_REPORT_FILTER_FIELDS (FILTER_FIELD_ID) ON DELETE CASCADE
+);
+
+CREATE TABLE DZ_REPORT_PARAMETERS (
+  PARAMETER_ID    RAW(16)       NOT NULL,
+  VERSION_ID      RAW(16)       NOT NULL,
+  PARAM_NAME      VARCHAR2(64)  NOT NULL,
+  DISPLAY_LABEL   VARCHAR2(128) NOT NULL,
+  DATAX_DATA_TYPE VARCHAR2(16)  NOT NULL,
+  IS_REQUIRED     CHAR(1) DEFAULT 'N' NOT NULL,
+  IS_MULTI_VALUE  CHAR(1) DEFAULT 'N' NOT NULL,
+  DEFAULT_VALUE   VARCHAR2(4000),
+  UI_CONTROL      VARCHAR2(16) DEFAULT 'TEXT' NOT NULL,
+  IS_SENSITIVE    CHAR(1) DEFAULT 'N' NOT NULL,
+  DISPLAY_ORDER   NUMBER(10)    NOT NULL,
+  CONSTRAINT DZ_RP_PK     PRIMARY KEY (PARAMETER_ID),
+  CONSTRAINT DZ_RP_UK     UNIQUE (VERSION_ID, PARAM_NAME),
+  CONSTRAINT DZ_RP_VER_FK FOREIGN KEY (VERSION_ID) REFERENCES DZ_REPORT_VERSIONS (VERSION_ID) ON DELETE CASCADE
+);
+
+-- [6] Per-Report Permissions & Column Restrictions (V0005 + V0012)
+CREATE TABLE DZ_REPORT_PERMISSIONS (
+  PERMISSION_ID  RAW(16)      NOT NULL,
+  REPORT_ID      RAW(16)      NOT NULL,
+  GRANTEE_TYPE   VARCHAR2(8)  NOT NULL,
+  GRANTEE_ID     RAW(16)      NOT NULL,
+  CAN_RUN        CHAR(1) DEFAULT 'N' NOT NULL,
+  CAN_EXPORT     CHAR(1) DEFAULT 'N' NOT NULL,
+  CAN_EDIT       CHAR(1) DEFAULT 'N' NOT NULL,
+  GRANTED_BY     VARCHAR2(256),
+  GRANTED_AT     TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  CONSTRAINT DZ_RPERM_PK      PRIMARY KEY (PERMISSION_ID),
+  CONSTRAINT DZ_RPERM_UK      UNIQUE (REPORT_ID, GRANTEE_TYPE, GRANTEE_ID),
+  CONSTRAINT DZ_RPERM_RPT_FK  FOREIGN KEY (REPORT_ID) REFERENCES DZ_REPORTS (REPORT_ID) ON DELETE CASCADE,
+  CONSTRAINT DZ_RPERM_TYPE_CK CHECK (GRANTEE_TYPE IN ('ROLE','USER'))
+);
+CREATE INDEX DZ_RPERM_GRANTEE_IX ON DZ_REPORT_PERMISSIONS (GRANTEE_TYPE, GRANTEE_ID);
+
+CREATE TABLE DZ_REPORT_COLUMN_RESTRICTIONS (
+  RESTRICTION_ID RAW(16)       NOT NULL,
+  REPORT_ID      RAW(16)       NOT NULL,
+  COLUMN_KEY     VARCHAR2(128) NOT NULL,
+  GRANTEE_TYPE   VARCHAR2(8)   NOT NULL,
+  GRANTEE_ID     RAW(16)       NOT NULL,
+  IS_HIDDEN      CHAR(1) DEFAULT 'Y' NOT NULL,
+  CREATED_BY     VARCHAR2(256),
+  CREATED_AT     TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  CONSTRAINT DZ_RCR_PK      PRIMARY KEY (RESTRICTION_ID),
+  CONSTRAINT DZ_RCR_UK      UNIQUE (REPORT_ID, COLUMN_KEY, GRANTEE_TYPE, GRANTEE_ID),
+  CONSTRAINT DZ_RCR_RPT_FK  FOREIGN KEY (REPORT_ID) REFERENCES DZ_REPORTS (REPORT_ID) ON DELETE CASCADE,
+  CONSTRAINT DZ_RCR_TYPE_CK CHECK (GRANTEE_TYPE IN ('ROLE','USER'))
+);
+
+-- [7] Templates & Favorites (V0006)
+CREATE TABLE DZ_REPORT_TEMPLATES (
+  TEMPLATE_ID           RAW(16)        NOT NULL,
+  REPORT_ID             RAW(16)        NOT NULL,
+  VERSION_ID            RAW(16)        NOT NULL,
+  USER_ID               RAW(16)        NOT NULL,
+  TEMPLATE_NAME         VARCHAR2(200)  NOT NULL,
+  DESCRIPTION           VARCHAR2(1000),
+  PARAMETERS_JSON       CLOB,
+  FILTER_TREE_JSON      CLOB,
+  SORTS_JSON            CLOB,
+  SELECTED_COLUMNS_JSON CLOB,
+  COMPATIBILITY_STATUS  VARCHAR2(20)   DEFAULT 'VALID' NOT NULL,
+  DIAGNOSTICS_JSON      CLOB,
+  LAST_CHECKED_AT       TIMESTAMP(6) WITH TIME ZONE,
+  CREATED_AT            TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  UPDATED_AT            TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  CONSTRAINT DZ_TPL_PK        PRIMARY KEY (TEMPLATE_ID),
+  CONSTRAINT DZ_TPL_RPT_FK    FOREIGN KEY (REPORT_ID) REFERENCES DZ_REPORTS (REPORT_ID),
+  CONSTRAINT DZ_TPL_VER_FK    FOREIGN KEY (VERSION_ID) REFERENCES DZ_REPORT_VERSIONS (VERSION_ID),
+  CONSTRAINT DZ_TPL_USR_FK    FOREIGN KEY (USER_ID) REFERENCES DZ_USERS (USER_ID),
+  CONSTRAINT DZ_TPL_COMPAT_CK CHECK (COMPATIBILITY_STATUS IN ('VALID','NEEDS_REVIEW','INVALID','MIGRATED'))
+);
+CREATE INDEX DZ_TPL_REPORT_USER_IX ON DZ_REPORT_TEMPLATES (REPORT_ID, USER_ID);
+CREATE INDEX DZ_TPL_USER_IX ON DZ_REPORT_TEMPLATES (USER_ID);
+
+CREATE TABLE DZ_REPORT_FAVORITES (
+  FAVORITE_ID  RAW(16) NOT NULL,
+  REPORT_ID    RAW(16) NOT NULL,
+  USER_ID      RAW(16) NOT NULL,
+  CREATED_AT   TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  CONSTRAINT DZ_FAV_PK         PRIMARY KEY (FAVORITE_ID),
+  CONSTRAINT DZ_FAV_RPT_FK     FOREIGN KEY (REPORT_ID) REFERENCES DZ_REPORTS (REPORT_ID),
+  CONSTRAINT DZ_FAV_USR_FK     FOREIGN KEY (USER_ID) REFERENCES DZ_USERS (USER_ID),
+  CONSTRAINT DZ_FAV_RPT_USR_UK UNIQUE (REPORT_ID, USER_ID)
+);
+
+-- [8] Executions, Audit Events & Settings (V0007 + V0008 + V0009 + V0013 + V0021)
+CREATE TABLE DZ_REPORT_EXECUTIONS (
+  EXECUTION_ID    RAW(16)       NOT NULL,
+  REPORT_ID       RAW(16)       NOT NULL,
+  VERSION_ID      RAW(16)       NOT NULL,
+  EXECUTED_BY     RAW(16)       NOT NULL,
+  STATUS          VARCHAR2(16)  NOT NULL,
+  ROW_COUNT       NUMBER(12),
+  ELAPSED_MS      NUMBER(12),
+  IS_TRUNCATED    CHAR(1) DEFAULT 'N' NOT NULL,
+  USED_GTT        CHAR(1) DEFAULT 'N' NOT NULL,
+  GTT_ROW_COUNT   NUMBER(12) DEFAULT 0 NOT NULL,
+  SQL_HASH        VARCHAR2(64),
+  ERROR_CATEGORY  VARCHAR2(32),
+  ERROR_MESSAGE   VARCHAR2(1024),
+  CREATED_AT      TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  FINISHED_AT     TIMESTAMP(6) WITH TIME ZONE,
+  CONSTRAINT DZ_EXEC_PK      PRIMARY KEY (EXECUTION_ID),
+  CONSTRAINT DZ_EXEC_RPT_FK  FOREIGN KEY (REPORT_ID) REFERENCES DZ_REPORTS (REPORT_ID),
+  CONSTRAINT DZ_EXEC_VER_FK  FOREIGN KEY (VERSION_ID) REFERENCES DZ_REPORT_VERSIONS (VERSION_ID),
+  CONSTRAINT DZ_EXEC_USR_FK  FOREIGN KEY (EXECUTED_BY) REFERENCES DZ_USERS (USER_ID),
+  CONSTRAINT DZ_EXEC_STAT_CK CHECK (STATUS IN ('RUNNING','SUCCESS','ERROR','TIMEOUT','CANCELLED'))
+);
+CREATE INDEX DZ_EXEC_USER_TIME_IX ON DZ_REPORT_EXECUTIONS (EXECUTED_BY, CREATED_AT DESC);
+CREATE INDEX DZ_EXEC_CREATED_STAT_IX ON DZ_REPORT_EXECUTIONS (CREATED_AT DESC, STATUS);
+
+CREATE TABLE DZ_AUDIT_EVENTS (
+  EVENT_ID       RAW(16)            NOT NULL,
+  OCCURRED_AT    TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  EVENT_CATEGORY VARCHAR2(32)       NOT NULL,
+  EVENT_TYPE     VARCHAR2(64)       NOT NULL,
+  OUTCOME        VARCHAR2(16)       DEFAULT 'SUCCESS' NOT NULL,
+  ACTOR_USER_ID  RAW(16),
+  ACTOR_USERNAME VARCHAR2(256),
+  TARGET_TYPE    VARCHAR2(64),
+  TARGET_ID      VARCHAR2(128),
+  TARGET_LABEL   VARCHAR2(256),
+  DETAIL_JSON    CLOB,
+  REQUEST_ID     VARCHAR2(64),
+  EXECUTION_ID   RAW(16),
+  IP_ADDRESS     VARCHAR2(64),
+  USER_AGENT     VARCHAR2(512 CHAR),
+  CONSTRAINT DZ_AUDIT_PK         PRIMARY KEY (EVENT_ID),
+  CONSTRAINT DZ_AUDIT_OUTCOME_CK CHECK (OUTCOME IN ('SUCCESS','FAILURE','ERROR'))
+);
+CREATE INDEX DZ_AUDIT_OCCURRED_IX ON DZ_AUDIT_EVENTS (OCCURRED_AT DESC);
+CREATE INDEX DZ_AUDIT_TYPE_IX ON DZ_AUDIT_EVENTS (EVENT_TYPE, OCCURRED_AT DESC);
+CREATE INDEX DZ_AUDIT_ACTOR_IX ON DZ_AUDIT_EVENTS (ACTOR_USER_ID, OCCURRED_AT DESC);
+CREATE INDEX DZ_AUDIT_TARGET_IX ON DZ_AUDIT_EVENTS (TARGET_TYPE, TARGET_ID);
+
+CREATE TABLE DZ_APPLICATION_SETTINGS (
+  SETTING_KEY   VARCHAR2(128) NOT NULL,
+  SETTING_VALUE VARCHAR2(4000),
+  DATATYPE      VARCHAR2(16)  DEFAULT 'STRING' NOT NULL,
+  DESCRIPTION   VARCHAR2(512),
+  IS_ENV_ONLY   CHAR(1)       DEFAULT 'N' NOT NULL,
+  UPDATED_AT    TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  UPDATED_BY    VARCHAR2(256),
+  CONSTRAINT DZ_SET_PK          PRIMARY KEY (SETTING_KEY),
+  CONSTRAINT DZ_SET_DATATYPE_CK CHECK (DATATYPE IN ('STRING','NUMBER','BOOLEAN','JSON')),
+  CONSTRAINT DZ_SET_ENVONLY_CK  CHECK (IS_ENV_ONLY IN ('Y','N'))
+);
+
+-- [9] Session-Private Global Temporary Tables for Large Multi-Value Lists (V0010)
+CREATE GLOBAL TEMPORARY TABLE DZ_TMP_TEXT (
+  EXECUTION_ID VARCHAR2(64)   NOT NULL,
+  SET_REF      VARCHAR2(64)   NOT NULL,
+  VAL          VARCHAR2(4000) NOT NULL
+) ON COMMIT PRESERVE ROWS;
+CREATE INDEX DZ_TMP_TEXT_IX ON DZ_TMP_TEXT (EXECUTION_ID, SET_REF, VAL);
+
+CREATE GLOBAL TEMPORARY TABLE DZ_TMP_NUMBER (
+  EXECUTION_ID VARCHAR2(64) NOT NULL,
+  SET_REF      VARCHAR2(64) NOT NULL,
+  VAL          NUMBER       NOT NULL
+) ON COMMIT PRESERVE ROWS;
+CREATE INDEX DZ_TMP_NUMBER_IX ON DZ_TMP_NUMBER (EXECUTION_ID, SET_REF, VAL);
+
+CREATE GLOBAL TEMPORARY TABLE DZ_TMP_DATE (
+  EXECUTION_ID VARCHAR2(64) NOT NULL,
+  SET_REF      VARCHAR2(64) NOT NULL,
+  VAL          DATE         NOT NULL
+) ON COMMIT PRESERVE ROWS;
+CREATE INDEX DZ_TMP_DATE_IX ON DZ_TMP_DATE (EXECUTION_ID, SET_REF, VAL);
+
+-- [10] Dashboards & Pinned Cards (V0014)
+CREATE TABLE DZ_DASHBOARDS (
+  DASHBOARD_ID   RAW(16)        NOT NULL,
+  TITLE          VARCHAR2(200)  NOT NULL,
+  DESCRIPTION    VARCHAR2(1000),
+  OWNER_USER_ID  RAW(16)        NOT NULL,
+  IS_SHARED      CHAR(1) DEFAULT 'Y' NOT NULL,
+  CREATED_AT     TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  UPDATED_AT     TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  CONSTRAINT DZ_DASH_PK        PRIMARY KEY (DASHBOARD_ID),
+  CONSTRAINT DZ_DASH_OWNER_FK  FOREIGN KEY (OWNER_USER_ID) REFERENCES DZ_USERS (USER_ID),
+  CONSTRAINT DZ_DASH_SHARED_CK CHECK (IS_SHARED IN ('Y','N'))
+);
+
+CREATE TABLE DZ_DASHBOARD_CARDS (
+  CARD_ID        RAW(16)       NOT NULL,
+  DASHBOARD_ID   RAW(16)       NOT NULL,
+  REPORT_ID      RAW(16)       NOT NULL,
+  TITLE          VARCHAR2(200) NOT NULL,
+  VIZ_TYPE       VARCHAR2(16)  DEFAULT 'TABLE' NOT NULL,
+  X_COLUMN       VARCHAR2(128),
+  Y_COLUMN       VARCHAR2(128),
+  COL_SPAN       NUMBER(2)     DEFAULT 1 NOT NULL,
+  DISPLAY_ORDER  NUMBER(10)    DEFAULT 1 NOT NULL,
+  CREATED_AT     TIMESTAMP(6) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  CONSTRAINT DZ_DCARD_PK      PRIMARY KEY (CARD_ID),
+  CONSTRAINT DZ_DCARD_DASH_FK FOREIGN KEY (DASHBOARD_ID) REFERENCES DZ_DASHBOARDS (DASHBOARD_ID) ON DELETE CASCADE,
+  CONSTRAINT DZ_DCARD_RPT_FK  FOREIGN KEY (REPORT_ID) REFERENCES DZ_REPORTS (REPORT_ID) ON DELETE CASCADE,
+  CONSTRAINT DZ_DCARD_VIZ_CK  CHECK (VIZ_TYPE IN ('TABLE','BAR','LINE','PIE','KPI'))
+);
+
+-- [11] Immutability Context Package & 5 Compound Triggers (V0021)
+CREATE OR REPLACE PACKAGE DZ_IMMUTABILITY_CTX
+  ACCESSIBLE BY (
+    TRIGGER DZ_RV_IMMUTABLE_TRG,
+    TRIGGER DZ_RCOL_IMMUTABLE_TRG,
+    TRIGGER DZ_RFF_IMMUTABLE_TRG,
+    TRIGGER DZ_RPARAM_IMMUTABLE_TRG,
+    TRIGGER DZ_RFO_IMMUTABLE_TRG
+  )
+AS
+  PROCEDURE clear_all;
+  PROCEDURE mark_deleting(p_ver_id IN RAW);
+  FUNCTION is_deleting(p_ver_id IN RAW) RETURN BOOLEAN;
+  PROCEDURE mark_deleting_ff(p_ff_id IN RAW);
+  FUNCTION is_deleting_ff(p_ff_id IN RAW) RETURN BOOLEAN;
+END DZ_IMMUTABILITY_CTX;
+/
+
+CREATE OR REPLACE PACKAGE BODY DZ_IMMUTABILITY_CTX AS
+  TYPE t_id_map IS TABLE OF PLS_INTEGER INDEX BY VARCHAR2(32);
+  g_deleting_vers t_id_map;
+  g_deleting_ffs  t_id_map;
+
+  PROCEDURE clear_all IS
+  BEGIN
+    g_deleting_vers.DELETE;
+    g_deleting_ffs.DELETE;
+  END clear_all;
+
+  PROCEDURE mark_deleting(p_ver_id IN RAW) IS
+  BEGIN
+    IF p_ver_id IS NOT NULL THEN
+      g_deleting_vers(RAWTOHEX(p_ver_id)) := 1;
+    END IF;
+  END mark_deleting;
+
+  FUNCTION is_deleting(p_ver_id IN RAW) RETURN BOOLEAN IS
+  BEGIN
+    IF p_ver_id IS NULL THEN
+      RETURN FALSE;
+    END IF;
+    RETURN g_deleting_vers.EXISTS(RAWTOHEX(p_ver_id));
+  END is_deleting;
+
+  PROCEDURE mark_deleting_ff(p_ff_id IN RAW) IS
+  BEGIN
+    IF p_ff_id IS NOT NULL THEN
+      g_deleting_ffs(RAWTOHEX(p_ff_id)) := 1;
+    END IF;
+  END mark_deleting_ff;
+
+  FUNCTION is_deleting_ff(p_ff_id IN RAW) RETURN BOOLEAN IS
+  BEGIN
+    IF p_ff_id IS NULL THEN
+      RETURN FALSE;
+    END IF;
+    RETURN g_deleting_ffs.EXISTS(RAWTOHEX(p_ff_id));
+  END is_deleting_ff;
+END DZ_IMMUTABILITY_CTX;
+/
+
+CREATE OR REPLACE TRIGGER DZ_RV_IMMUTABLE_TRG
+FOR UPDATE OR DELETE ON DZ_REPORT_VERSIONS
+COMPOUND TRIGGER
+  FUNCTION clob_eq(a IN CLOB, b IN CLOB) RETURN BOOLEAN IS
+  BEGIN
+    IF a IS NULL AND b IS NULL THEN RETURN TRUE; END IF;
+    IF a IS NULL OR b IS NULL THEN RETURN FALSE; END IF;
+    RETURN DBMS_LOB.COMPARE(a, b) = 0;
+  END clob_eq;
+
+  FUNCTION str_eq(a IN VARCHAR2, b IN VARCHAR2) RETURN BOOLEAN IS
+  BEGIN
+    IF a IS NULL AND b IS NULL THEN RETURN TRUE; END IF;
+    IF a IS NULL OR b IS NULL THEN RETURN FALSE; END IF;
+    RETURN a = b;
+  END str_eq;
+
+  BEFORE STATEMENT IS
+  BEGIN
+    DZ_IMMUTABILITY_CTX.clear_all;
+  END BEFORE STATEMENT;
+
+  BEFORE EACH ROW IS
+    v_allowed BOOLEAN := FALSE;
+  BEGIN
+    IF :OLD.STATUS = 'ARCHIVED' THEN
+      RAISE_APPLICATION_ERROR(-20001, 'Archived report versions are permanently immutable.');
+    END IF;
+
+    IF :OLD.STATUS IN ('PUBLISHED', 'SUPERSEDED') THEN
+      IF DELETING THEN
+        RAISE_APPLICATION_ERROR(-20001, 'Published or superseded report versions cannot be deleted.');
+      END IF;
+
+      v_allowed :=
+        (
+          (:OLD.STATUS = 'PUBLISHED' AND :NEW.STATUS IN ('SUPERSEDED', 'ARCHIVED')) OR
+          (:OLD.STATUS = 'SUPERSEDED' AND :NEW.STATUS = 'ARCHIVED')
+        )
+        AND :NEW.VERSION_ID = :OLD.VERSION_ID
+        AND :NEW.REPORT_ID = :OLD.REPORT_ID
+        AND :NEW.VERSION_NUMBER = :OLD.VERSION_NUMBER
+        AND str_eq(:NEW.REPORT_MODE, :OLD.REPORT_MODE)
+        AND str_eq(:NEW.SQL_MODE, :OLD.SQL_MODE)
+        AND clob_eq(:NEW.SQL_TEXT, :OLD.SQL_TEXT)
+        AND clob_eq(:NEW.VISUAL_DEFINITION_JSON, :OLD.VISUAL_DEFINITION_JSON)
+        AND clob_eq(:NEW.DEFAULT_SORT_JSON, :OLD.DEFAULT_SORT_JSON)
+        AND :NEW.ROW_LIMIT = :OLD.ROW_LIMIT
+        AND :NEW.TIMEOUT_SECONDS = :OLD.TIMEOUT_SECONDS
+        AND str_eq(:NEW.DEFINITION_HASH, :OLD.DEFINITION_HASH)
+        AND str_eq(:NEW.PUBLISHED_BY, :OLD.PUBLISHED_BY)
+        AND ((:NEW.PUBLISHED_AT IS NULL AND :OLD.PUBLISHED_AT IS NULL) OR :NEW.PUBLISHED_AT = :OLD.PUBLISHED_AT)
+        AND str_eq(:NEW.CREATED_BY, :OLD.CREATED_BY)
+        AND :NEW.CREATED_AT = :OLD.CREATED_AT;
+
+      IF NOT v_allowed THEN
+        RAISE_APPLICATION_ERROR(-20002, 'Published or superseded report versions are immutable.');
+      END IF;
+    ELSIF DELETING THEN
+      DZ_IMMUTABILITY_CTX.mark_deleting(:OLD.VERSION_ID);
+    END IF;
+  END BEFORE EACH ROW;
+
+  AFTER STATEMENT IS
+  BEGIN
+    DZ_IMMUTABILITY_CTX.clear_all;
+  END AFTER STATEMENT;
+END DZ_RV_IMMUTABLE_TRG;
+/
+
+CREATE OR REPLACE TRIGGER DZ_RFF_IMMUTABLE_TRG
+FOR INSERT OR UPDATE OR DELETE ON DZ_REPORT_FILTER_FIELDS
+COMPOUND TRIGGER
+  PROCEDURE assert_editable_version(p_ver_id IN RAW, p_is_delete IN BOOLEAN) IS
+    v_status DZ_REPORT_VERSIONS.STATUS%TYPE;
+  BEGIN
+    IF p_ver_id IS NULL THEN RETURN; END IF;
+    IF p_is_delete AND DZ_IMMUTABILITY_CTX.is_deleting(p_ver_id) THEN RETURN; END IF;
+    SELECT STATUS INTO v_status FROM DZ_REPORT_VERSIONS WHERE VERSION_ID = p_ver_id FOR UPDATE;
+    IF v_status NOT IN ('DRAFT', 'TESTING') THEN
+      RAISE_APPLICATION_ERROR(-20003, 'Report filter fields of published, superseded, or archived versions are immutable.');
+    END IF;
+  EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+      RAISE_APPLICATION_ERROR(-20003, 'Parent report version not found.');
+  END assert_editable_version;
+
+  BEFORE EACH ROW IS
+  BEGIN
+    IF DELETING OR UPDATING THEN
+      assert_editable_version(:OLD.VERSION_ID, DELETING);
+      IF DELETING THEN
+        DZ_IMMUTABILITY_CTX.mark_deleting_ff(:OLD.FILTER_FIELD_ID);
+      END IF;
+    END IF;
+    IF INSERTING OR (UPDATING AND :NEW.VERSION_ID != :OLD.VERSION_ID) THEN
+      assert_editable_version(:NEW.VERSION_ID, FALSE);
+    END IF;
+  END BEFORE EACH ROW;
+END DZ_RFF_IMMUTABLE_TRG;
+/
+
+CREATE OR REPLACE TRIGGER DZ_RCOL_IMMUTABLE_TRG
+FOR INSERT OR UPDATE OR DELETE ON DZ_REPORT_COLUMNS
+COMPOUND TRIGGER
+  PROCEDURE assert_editable_version(p_ver_id IN RAW, p_is_delete IN BOOLEAN) IS
+    v_status DZ_REPORT_VERSIONS.STATUS%TYPE;
+  BEGIN
+    IF p_ver_id IS NULL THEN RETURN; END IF;
+    IF p_is_delete AND DZ_IMMUTABILITY_CTX.is_deleting(p_ver_id) THEN RETURN; END IF;
+    SELECT STATUS INTO v_status FROM DZ_REPORT_VERSIONS WHERE VERSION_ID = p_ver_id FOR UPDATE;
+    IF v_status NOT IN ('DRAFT', 'TESTING') THEN
+      RAISE_APPLICATION_ERROR(-20003, 'Report columns of published, superseded, or archived versions are immutable.');
+    END IF;
+  EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+      RAISE_APPLICATION_ERROR(-20003, 'Parent report version not found.');
+  END assert_editable_version;
+
+  BEFORE EACH ROW IS
+  BEGIN
+    IF DELETING OR UPDATING THEN
+      assert_editable_version(:OLD.VERSION_ID, DELETING);
+    END IF;
+    IF INSERTING OR (UPDATING AND :NEW.VERSION_ID != :OLD.VERSION_ID) THEN
+      assert_editable_version(:NEW.VERSION_ID, FALSE);
+    END IF;
+  END BEFORE EACH ROW;
+END DZ_RCOL_IMMUTABLE_TRG;
+/
+
+CREATE OR REPLACE TRIGGER DZ_RPARAM_IMMUTABLE_TRG
+FOR INSERT OR UPDATE OR DELETE ON DZ_REPORT_PARAMETERS
+COMPOUND TRIGGER
+  PROCEDURE assert_editable_version(p_ver_id IN RAW, p_is_delete IN BOOLEAN) IS
+    v_status DZ_REPORT_VERSIONS.STATUS%TYPE;
+  BEGIN
+    IF p_ver_id IS NULL THEN RETURN; END IF;
+    IF p_is_delete AND DZ_IMMUTABILITY_CTX.is_deleting(p_ver_id) THEN RETURN; END IF;
+    SELECT STATUS INTO v_status FROM DZ_REPORT_VERSIONS WHERE VERSION_ID = p_ver_id FOR UPDATE;
+    IF v_status NOT IN ('DRAFT', 'TESTING') THEN
+      RAISE_APPLICATION_ERROR(-20003, 'Report parameters of published, superseded, or archived versions are immutable.');
+    END IF;
+  EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+      RAISE_APPLICATION_ERROR(-20003, 'Parent report version not found.');
+  END assert_editable_version;
+
+  BEFORE EACH ROW IS
+  BEGIN
+    IF DELETING OR UPDATING THEN
+      assert_editable_version(:OLD.VERSION_ID, DELETING);
+    END IF;
+    IF INSERTING OR (UPDATING AND :NEW.VERSION_ID != :OLD.VERSION_ID) THEN
+      assert_editable_version(:NEW.VERSION_ID, FALSE);
+    END IF;
+  END BEFORE EACH ROW;
+END DZ_RPARAM_IMMUTABLE_TRG;
+/
+
+CREATE OR REPLACE TRIGGER DZ_RFO_IMMUTABLE_TRG
+FOR INSERT OR UPDATE OR DELETE ON DZ_REPORT_FILTER_OPERATORS
+COMPOUND TRIGGER
+  PROCEDURE assert_editable_ff(p_ff_id IN RAW, p_is_delete IN BOOLEAN) IS
+    v_status DZ_REPORT_VERSIONS.STATUS%TYPE;
+  BEGIN
+    IF p_ff_id IS NULL THEN RETURN; END IF;
+    IF p_is_delete AND DZ_IMMUTABILITY_CTX.is_deleting_ff(p_ff_id) THEN RETURN; END IF;
+    SELECT rv.STATUS INTO v_status
+    FROM DZ_REPORT_FILTER_FIELDS ff
+    JOIN DZ_REPORT_VERSIONS rv ON rv.VERSION_ID = ff.VERSION_ID
+    WHERE ff.FILTER_FIELD_ID = p_ff_id
+    FOR UPDATE OF rv.STATUS;
+    IF v_status NOT IN ('DRAFT', 'TESTING') THEN
+      RAISE_APPLICATION_ERROR(-20003, 'Report filter operators of published, superseded, or archived versions are immutable.');
+    END IF;
+  EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+      RAISE_APPLICATION_ERROR(-20003, 'Parent filter field or report version not found.');
+  END assert_editable_ff;
+
+  BEFORE EACH ROW IS
+  BEGIN
+    IF DELETING OR UPDATING THEN
+      assert_editable_ff(:OLD.FILTER_FIELD_ID, DELETING);
+    END IF;
+    IF INSERTING OR (UPDATING AND :NEW.FILTER_FIELD_ID != :OLD.FILTER_FIELD_ID) THEN
+      assert_editable_ff(:NEW.FILTER_FIELD_ID, FALSE);
+    END IF;
+  END BEFORE EACH ROW;
+END DZ_RFO_IMMUTABLE_TRG;
+/
+
+-- [12] Seed Data: 17 Permissions, 4 System Roles & Role Mappings (S0001)
+MERGE INTO DZ_PERMISSIONS p USING (
+  SELECT 'user.manage'              AS CODE, 'Manage users and overrides' AS DESCRIPT, 'ADMIN'  AS CAT FROM DUAL UNION ALL
+  SELECT 'role.manage',             'Manage roles',               'ADMIN'  FROM DUAL UNION ALL
+  SELECT 'directory.manage',        'Manage AD group mappings',   'ADMIN'  FROM DUAL UNION ALL
+  SELECT 'datasource.manage',       'Manage data sources',        'DATA'   FROM DUAL UNION ALL
+  SELECT 'report.create',           'Create and edit reports',    'REPORT' FROM DUAL UNION ALL
+  SELECT 'report.edit.any',         'Edit any report',            'REPORT' FROM DUAL UNION ALL
+  SELECT 'report.publish',          'Publish reports',            'REPORT' FROM DUAL UNION ALL
+  SELECT 'report.archive',          'Archive reports',            'REPORT' FROM DUAL UNION ALL
+  SELECT 'report.permission.manage','Manage report permissions',  'REPORT' FROM DUAL UNION ALL
+  SELECT 'report.access.all',       'Bypass report ACLs and hidden columns', 'REPORT' FROM DUAL UNION ALL
+  SELECT 'report.run',              'Run permitted reports',      'REPORT' FROM DUAL UNION ALL
+  SELECT 'template.manage.own',     'Manage own templates',       'REPORT' FROM DUAL UNION ALL
+  SELECT 'execution.view.all',      'View all executions',        'AUDIT'  FROM DUAL UNION ALL
+  SELECT 'execution.cancel.all',    'Cancel any user execution',  'AUDIT'  FROM DUAL UNION ALL
+  SELECT 'audit.view',              'View audit trail',           'AUDIT'  FROM DUAL UNION ALL
+  SELECT 'settings.manage',         'Manage application settings','ADMIN'  FROM DUAL UNION ALL
+  SELECT 'admin.surface',           'Access admin console',       'ADMIN'  FROM DUAL
+) src ON (p.PERMISSION_CODE = src.CODE)
+WHEN NOT MATCHED THEN INSERT (PERMISSION_ID, PERMISSION_CODE, DESCRIPTION, CATEGORY)
+  VALUES (SYS_GUID(), src.CODE, src.DESCRIPT, src.CAT);
+
+MERGE INTO DZ_ROLES r USING (
+  SELECT 'SYS_ADMIN'    AS CODE, 'System Administrator' AS NAME, 'Full system access'                                 AS DESCRIPT, 'Y' AS SYS FROM DUAL UNION ALL
+  SELECT 'REPORT_ADMIN',         'Report Administrator', 'Manage reports and data sources',                                    'Y'         FROM DUAL UNION ALL
+  SELECT 'USER',                 'Standard User',        'Run permitted reports and manage own templates',                     'Y'         FROM DUAL UNION ALL
+  SELECT 'AUDITOR',              'Auditor',              'Read-only access to audit trail and executions',                     'Y'         FROM DUAL
+) src ON (UPPER(r.ROLE_CODE) = UPPER(src.CODE))
+WHEN NOT MATCHED THEN INSERT (ROLE_ID, ROLE_CODE, ROLE_NAME, DESCRIPTION, IS_SYSTEM, IS_ACTIVE)
+  VALUES (SYS_GUID(), src.CODE, src.NAME, src.DESCRIPT, src.SYS, 'Y');
+
+MERGE INTO DZ_ROLE_PERMISSIONS rp USING (
+  SELECT r.ROLE_ID, p.PERMISSION_ID
+  FROM DZ_ROLES r, DZ_PERMISSIONS p
+  WHERE UPPER(r.ROLE_CODE) = 'SYS_ADMIN'
+) src ON (rp.ROLE_ID = src.ROLE_ID AND rp.PERMISSION_ID = src.PERMISSION_ID)
+WHEN NOT MATCHED THEN INSERT (ROLE_ID, PERMISSION_ID) VALUES (src.ROLE_ID, src.PERMISSION_ID);
+
+MERGE INTO DZ_ROLE_PERMISSIONS rp USING (
+  SELECT r.ROLE_ID, p.PERMISSION_ID
+  FROM DZ_ROLES r, DZ_PERMISSIONS p
+  WHERE UPPER(r.ROLE_CODE) = 'REPORT_ADMIN'
+    AND p.PERMISSION_CODE IN (
+      'datasource.manage','report.create','report.edit.any','report.publish',
+      'report.archive','report.permission.manage','report.run','template.manage.own',
+      'execution.view.all','execution.cancel.all','admin.surface'
+    )
+) src ON (rp.ROLE_ID = src.ROLE_ID AND rp.PERMISSION_ID = src.PERMISSION_ID)
+WHEN NOT MATCHED THEN INSERT (ROLE_ID, PERMISSION_ID) VALUES (src.ROLE_ID, src.PERMISSION_ID);
+
+MERGE INTO DZ_ROLE_PERMISSIONS rp USING (
+  SELECT r.ROLE_ID, p.PERMISSION_ID
+  FROM DZ_ROLES r, DZ_PERMISSIONS p
+  WHERE UPPER(r.ROLE_CODE) = 'USER'
+    AND p.PERMISSION_CODE IN ('report.run','template.manage.own')
+) src ON (rp.ROLE_ID = src.ROLE_ID AND rp.PERMISSION_ID = src.PERMISSION_ID)
+WHEN NOT MATCHED THEN INSERT (ROLE_ID, PERMISSION_ID) VALUES (src.ROLE_ID, src.PERMISSION_ID);
+
+MERGE INTO DZ_ROLE_PERMISSIONS rp USING (
+  SELECT r.ROLE_ID, p.PERMISSION_ID
+  FROM DZ_ROLES r, DZ_PERMISSIONS p
+  WHERE UPPER(r.ROLE_CODE) = 'AUDITOR'
+    AND p.PERMISSION_CODE IN ('audit.view','execution.view.all')
+) src ON (rp.ROLE_ID = src.ROLE_ID AND rp.PERMISSION_ID = src.PERMISSION_ID)
+WHEN NOT MATCHED THEN INSERT (ROLE_ID, PERMISSION_ID) VALUES (src.ROLE_ID, src.PERMISSION_ID);
+
+-- [13] Seed Data: Default Report Categories (S0003)
+MERGE INTO DZ_REPORT_CATEGORIES c USING (
+  SELECT 'GENERAL'    AS CODE, 'General'    AS NAME, 1 AS ORD FROM DUAL UNION ALL
+  SELECT 'OPERATIONS',         'Operations',         2        FROM DUAL UNION ALL
+  SELECT 'FINANCE',            'Finance',            3        FROM DUAL UNION ALL
+  SELECT 'COMPLIANCE',         'Compliance',         4        FROM DUAL
+) src ON (c.CATEGORY_CODE = src.CODE)
+WHEN NOT MATCHED THEN INSERT (CATEGORY_ID, CATEGORY_CODE, CATEGORY_NAME, DISPLAY_ORDER)
+  VALUES (SYS_GUID(), src.CODE, src.NAME, src.ORD);
+
+COMMIT;
+
+-- [14] Final GTT Grants for DZ_RPT_READER (Run as SYSDBA or DZAPP after table creation)
+GRANT SELECT, INSERT, DELETE ON DZAPP.DZ_TMP_TEXT   TO DZ_RPT_READER;
+GRANT SELECT, INSERT, DELETE ON DZAPP.DZ_TMP_NUMBER TO DZ_RPT_READER;
+GRANT SELECT, INSERT, DELETE ON DZAPP.DZ_TMP_DATE   TO DZ_RPT_READER;
+
+-- Run as SYSDBA (or DZ_RPT_READER) so unqualified GTT references resolve:
+CREATE OR REPLACE SYNONYM DZ_RPT_READER.DZ_TMP_TEXT   FOR DZAPP.DZ_TMP_TEXT;
+CREATE OR REPLACE SYNONYM DZ_RPT_READER.DZ_TMP_NUMBER FOR DZAPP.DZ_TMP_NUMBER;
+CREATE OR REPLACE SYNONYM DZ_RPT_READER.DZ_TMP_DATE   FOR DZAPP.DZ_TMP_DATE;
+
+--------------------------------------------------------------------------------
+4.6 Verify All Oracle Objects Are Valid
+--------------------------------------------------------------------------------
+
+Run as DZAPP:
+  SELECT OBJECT_NAME, OBJECT_TYPE, STATUS FROM USER_OBJECTS WHERE STATUS <> 'VALID';
+  -- Must return: no rows selected
+
+  SELECT * FROM USER_ERRORS;
+  -- Must return: no rows selected
+
+  SELECT COUNT(*) AS TABLE_COUNT FROM USER_TABLES;
+  -- Expected: 31 tables (including DZ_SCHEMA_MIGRATIONS & 3 GTTs)
+
+  SELECT ROLE_CODE, COUNT(rp.PERMISSION_ID) AS PERM_COUNT
+  FROM DZ_ROLES r
+  LEFT JOIN DZ_ROLE_PERMISSIONS rp ON rp.ROLE_ID = r.ROLE_ID
+  GROUP BY ROLE_CODE
+  ORDER BY ROLE_CODE;
+  -- Expected: AUDITOR=2, REPORT_ADMIN=11, SYS_ADMIN=17, USER=2
+
+  (Note: AUDITOR intentionally does NOT hold admin.surface; REPORT_ADMIN
+   intentionally does NOT hold report.access.all.)
+
+--------------------------------------------------------------------------------
+4.7 Alternative (Recommended): Automated Migration Using migrate.js
+--------------------------------------------------------------------------------
+
+After creating DZAPP (4.2), DZ_RPT_READER (4.3), business SELECT grants (4.4),
+deploying the app (Part 6.1), and writing C:\DataZen\config\.env (Part 6.3):
+
+  cd C:\DataZen\app
+  node --env-file=C:\DataZen\config\.env dist\database\migrate.js --status
+  node --env-file=C:\DataZen\config\.env dist\database\migrate.js
+
+Then grant the 3 GTTs & synonyms to DZ_RPT_READER (step [14] above) as SYSDBA.
+Re-running `migrate.js` later is idempotent (only pending V#### scripts run).
+To re-seed roles/categories without touching users/reports:
+  node --env-file=C:\DataZen\config\.env dist\database\migrate.js --reseed
+
+
+================================================================================
+PART 5 : ACTIVE DIRECTORY (LDAPS) SETUP - FROM BEGINNING TO SIGN-IN
+================================================================================
+
+Step 5.1 - Verify Connectivity & DNS to Domain Controllers
+  From the DataZen Windows Server (PowerShell):
+    Resolve-DnsName dc01.corp.local
+    Resolve-DnsName dc02.corp.local
+    Test-NetConnection -ComputerName dc01.corp.local -Port 636
+    Test-NetConnection -ComputerName dc02.corp.local -Port 636
+  Both must report: TcpTestSucceeded : True.
+
+  (DataZen REFUSES plaintext ldap:// in production. LDAPS TCP 636 is mandatory.)
+
+Step 5.2 - Create the AD Bind Service Account
+  In Active Directory Users and Computers (dsa.msc) on a DC/RSAT workstation:
+    1. Navigate to OU=Service Accounts (or create a dedicated OU).
+    2. Create a standard User object:
+         Logon name (sAMAccountName): svc-datazen
+         Display name               : DataZen LDAPS Bind Service
+    3. Set a strong random 24+ char password.
+    4. Check "Password never expires" (or rotate periodically + update .env).
+    5. Check "User cannot change password".
+    6. Do NOT add to Domain Admins or Account Operators - standard Domain User
+       read access is sufficient for searching users and reading tokenGroups.
+    7. Copy the exact Distinguished Name (DN), e.g.:
+         CN=svc-datazen,OU=Service Accounts,DC=corp,DC=local
+
+  Verify via PowerShell:
+    Get-ADUser -Identity "svc-datazen" | Select-Object DistinguishedName, Enabled
+
+  Note on tokenGroups:
+    Active Directory computes nested security group SIDs via the `tokenGroups`
+    constructed attribute. Ensure svc-datazen has permission to read
+    `tokenGroups` on user objects (default for Authenticated Users in most AD
+    domains; if restricted by hardened ACLs, grant Read Property on
+    tokenGroups to svc-datazen on the user OUs).
+
+Step 5.3 - Create AD Security Groups & Capture Their Exact SIDs
+  Create Global or Universal Security Groups in AD (e.g., in OU=DataZen Groups):
+    1. DataZen-SysAdmins     -> Maps to SYS_ADMIN    (full control)
+    2. DataZen-ReportAdmins  -> Maps to REPORT_ADMIN (build/publish reports)
+    3. DataZen-Users         -> Maps to USER         (run permitted reports)
+    4. DataZen-Auditors      -> Maps to AUDITOR      (read-only audit/logs)
+
+  Add your initial admin user(s) into DataZen-SysAdmins.
+  Retrieve exact SIDs and DNs (PowerShell with AD module):
+    Get-ADGroup -Filter 'Name -like "DataZen-*"' |
+      Select-Object Name, SID, DistinguishedName |
+      Format-List
+
+  Save the output! Example SID format:
+    S-1-5-21-1234567890-2345678901-3456789012-1104
+
+  Note your Base Search DN (either domain root or narrower Users/Employees OU):
+    Example: DC=corp,DC=local
+    (If narrowing to an OU like OU=Employees,DC=corp,DC=local, make sure EVERY
+     DataZen user resides underneath that OU.)
+
+Step 5.4 - Export Corporate Root/Issuing CA Certificate to PEM
+  Node.js verifies LDAPS server certificates using strict TLS validation
+  (rejectUnauthorized: true). You MUST provide the issuing/root CA chain in
+  Base-64 PEM format.
+
+  Method A - From Windows Certificate Store (PowerShell):
+    1. Open certlm.msc -> Trusted Root Certification Authorities -> Certificates.
+    2. Locate your Enterprise Root CA (and any Intermediate/Issuing CA under
+       Intermediate Certification Authorities).
+    3. Right-click -> All Tasks -> Export -> Next ->
+       Select "Base-64 encoded X.509 (.CER)" -> Save to:
+       C:\DataZen\config\corp-root-ca.pem
+    4. If there is an Intermediate/Issuing CA as well, concatenate both PEM
+       files into corp-root-ca.pem (Root + Intermediate, each with BEGIN/END
+       CERTIFICATE blocks):
+       Get-Content root.pem, issuing.pem | Set-Content C:\DataZen\config\corp-root-ca.pem
+
+  Method B - Convert DER (.cer) to PEM using OpenSSL:
+    openssl x509 -inform der -in corp-root-ca.cer -out C:\DataZen\config\corp-root-ca.pem
+
+  Verify the PEM file is valid:
+    openssl x509 -in C:\DataZen\config\corp-root-ca.pem -noout -subject -issuer -dates
+
+Step 5.5 - Verify LDAPS Certificate on Domain Controllers
+  From the DataZen server (if OpenSSL is installed):
+    openssl s_client -connect dc01.corp.local:636 -CAfile C:\DataZen\config\corp-root-ca.pem -verify_return_error </dev/null
+
+  Confirm:
+    - Hostname `dc01.corp.local` matches the DC certificate's SAN (Subject Alt Name)
+    - Verify return code: 0 (ok)
+    - Certificate expiration date is well in the future (set calendar reminder
+      to update corp-root-ca.pem before CA renewal!)
+
+  If DCs do NOT listen on port 636 yet:
+    On AD CS, install/enable the "Domain Controller Authentication" or
+    "Kerberos Authentication" certificate template and run `gpupdate /force`
+    + `certutil -pulse` on each Domain Controller, then reboot or restart NTDS.
+
+Step 5.6 - Test AD Service Bind & User Lookup from PowerShell
+  Quick test using .NET LDAP over SSL (no extra tools needed):
+    Add-Type -AssemblyName System.DirectoryServices.Protocols
+    $id = New-Object System.DirectoryServices.Protocols.LdapDirectoryIdentifier("dc01.corp.local", 636)
+    $conn = New-Object System.DirectoryServices.Protocols.LdapConnection($id)
+    $conn.SessionOptions.ProtocolVersion = 3
+    $conn.SessionOptions.SecureSocketLayer = $true
+    $conn.AuthType = [System.DirectoryServices.Protocols.AuthType]::Basic
+    $cred = New-Object System.Net.NetworkCredential("CN=svc-datazen,OU=Service Accounts,DC=corp,DC=local", "<SVC_PASSWORD>")
+    $conn.Bind($cred)
+    "LDAPS BIND SUCCEEDED"
+    $conn.Dispose()
+
+Step 5.7 - How DataZen Authenticates & Resolves Roles
+  1. User submits username + password on https://datazen.corp.local/login.
+  2. Pre-bind throttle checks DZ_LOGIN_ATTEMPTS for (username, IP) in the last
+     15 minutes (5 failures -> HTTP 429 AUTH_THROTTLED without hitting AD).
+  3. DataZen binds to LDAP_URL (failover across comma-separated DCs) using
+     LDAP_BIND_DN / LDAP_BIND_PASSWORD and searches LDAP_USER_SEARCH_BASE with:
+       (&<LDAP_USER_FILTER>(|(sAMAccountName=<user>)(userPrincipalName=<user>)))
+  4. Rejects ambiguous matches (>1 user) or missing DN.
+  5. Opens a separate LDAPS bind as the user's distinguishedName + password
+     to verify credentials BEFORE disclosing disabled/locked/expired flags.
+  6. Reads `userAccountControl` & `msDS-User-Account-Control-Computed`.
+  7. Resolves all nested AD security group SIDs via `tokenGroups`.
+  8. Upserts user into DZ_USERS (keyed by AD objectGUID; NEVER stores passwords).
+  9. Resolves roles: (DZ_AD_GROUP_ROLE_MAPPINGS ∪ GRANT overrides) \ DENY overrides.
+ 10. If LDAP_REQUIRE_ENTITLEMENT=true and user has 0 roles -> AUTH_NOT_ENTITLED.
+ 11. Issues HttpOnly + Secure + SameSite=Lax JWT access cookie (dz_at),
+     rotated refresh token cookie (dz_rt, Path=/auth), and session-bound CSRF
+     cookie (dz_csrf).
+
+
+================================================================================
+PART 6 : RELEASE DEPLOYMENT & PRODUCTION .ENV CONFIGURATION
+================================================================================
+
+Step 6.1 - Build & Deploy Application Bundle
+  On a build workstation (with devDependencies installed):
+    cd D:\DataZen-v2
+    npm ci
+    npm run typecheck
+    npm run lint
+    node scripts/package-release.mjs
+
+  Verify D:\DataZen-v2\release\datazen-v2.zip contains:
+    - dist/ (including dist/src/server.js, dist/database/migrate.js,
+      dist/scripts/retention.js, dist/scripts/bootstrap-ad-group.js,
+      dist/deploy/healthcheck.js)
+    - public/css/app.css, public/js/*, public/fonts/*.woff2
+    - database/migrations/V0001..V0021, database/seeds/S0001, S0003
+    - deploy/*, package.json, package-lock.json
+    - NO .env, NO dev-users.json, NO cred.txt, NO *.key/*.pem/*.pfx/*.p12/*.jks
+
+  Copy datazen-v2.zip to Windows Server and extract into C:\DataZen\app:
+    Expand-Archive -Path datazen-v2.zip -DestinationPath C:\DataZen\app -Force
+
+  Install production dependencies ONLY on the server:
+    cd C:\DataZen\app
+    npm ci --omit=dev
+
+Step 6.2 - Generate Two Distinct 64+ Char Cryptographic Secrets
+  Run in PowerShell on the server (copy outputs directly into .env):
+
+    node -e "console.log('SESSION_SECRET=' + require('crypto').randomBytes(48).toString('hex'))"
+    node -e "console.log('DOWNLOAD_TOKEN_SECRET=' + require('crypto').randomBytes(48).toString('hex'))"
+
+  Each value MUST be >= 64 chars, high entropy, and DIFFERENT from each other.
+
+Step 6.3 - Create C:\DataZen\config\.env
+  Paste and replace every <PLACEHOLDER> (do NOT put quotes around values
+  unless needed, and avoid leading/trailing spaces):
+
+    # ── Environment ──────────────────────────────────────────────────────────
+    NODE_ENV=production
+    APP_NAME=DataZen
+    APP_TIMEZONE=Asia/Kolkata
+    APP_BASE_URL=https://datazen.corp.local
+    LOG_LEVEL=info
+    LOG_DIR=C:\DataZen\logs
+    LOG_SQL=false
+
+    # ── HTTP ─────────────────────────────────────────────────────────────────
+    PORT=3000
+    HOST=127.0.0.1
+    CORS_ORIGINS=https://datazen.corp.local
+    TRUST_PROXY=1
+    SHUTDOWN_GRACE_MS=20000
+
+    # ── Oracle ───────────────────────────────────────────────────────────────
+    ORACLE_HOST=oracle-prod.corp.local
+    ORACLE_PORT=1521
+    ORACLE_SERVICE=ORCLPDB1
+    ORACLE_USER=DZAPP
+    ORACLE_PASSWORD=<STRONG_DZAPP_PASSWORD>
+    ORACLE_REPORT_USER=DZ_RPT_READER
+    ORACLE_REPORT_PASSWORD=<STRONG_RPT_READER_PASSWORD>
+    ORACLE_CLIENT_MODE=thin
+    ORACLE_POOL_MIN=2
+    ORACLE_POOL_MAX=20
+    ORACLE_POOL_INCREMENT=1
+    ORACLE_POOL_TIMEOUT_SEC=120
+    ORACLE_QUEUE_TIMEOUT_MS=15000
+    ORACLE_PING_INTERVAL_SEC=60
+    ORACLE_STMT_CACHE_SIZE=40
+    ORACLE_FETCH_ARRAY_SIZE=200
+    ORACLE_METADATA_RESERVE=5
+
+    # Note: ORACLE_POOL_MAX applies independently to BOTH pools (DZAPP and
+    # DZ_RPT_READER), so Oracle may see up to 2 * ORACLE_POOL_MAX sessions (40).
+
+    # ── Active Directory (LDAPS) ─────────────────────────────────────────────
+    LDAP_ENABLED=true
+    LDAP_URL=ldaps://dc01.corp.local:636,ldaps://dc02.corp.local:636
+    LDAP_ALLOW_PLAINTEXT=false
+    AD_TLS_CA_PATH=C:\DataZen\config\corp-root-ca.pem
+    LDAP_CONNECT_TIMEOUT_MS=5000
+    LDAP_OPERATION_TIMEOUT_MS=8000
+    LDAP_BIND_DN=CN=svc-datazen,OU=Service Accounts,DC=corp,DC=local
+    LDAP_BIND_PASSWORD=<SVC_DATAZEN_PASSWORD>
+    LDAP_USER_SEARCH_BASE=DC=corp,DC=local
+    LDAP_USER_FILTER=(objectClass=user)(objectCategory=person)
+    LDAP_REQUIRE_ENTITLEMENT=true
+    DEV_LOCAL_AUTH=false
+
+    # ── Authentication & Tokens ──────────────────────────────────────────────
+    SESSION_SECRET=<96_HEX_CHARS_FROM_STEP_6_2_A>
+    SESSION_ACCESS_TTL_SEC=900
+    SESSION_REFRESH_TTL_SEC=28800
+    SESSION_ABSOLUTE_TTL_SEC=43200
+    DOWNLOAD_TOKEN_SECRET=<96_HEX_CHARS_FROM_STEP_6_2_B>
+    DOWNLOAD_TOKEN_TTL_SEC=60
+
+    # ── Execution Limits ─────────────────────────────────────────────────────
+    DEFAULT_PAGE_SIZE=50
+    MAX_PAGE_SIZE=500
+    MAX_ROWS_GRID=10000
+    MAX_ROWS_EXPORT=500000
+    QUERY_TIMEOUT_SEC=120
+    EXPORT_TIMEOUT_SEC=900
+    MAX_CONCURRENT_EXECUTIONS=10
+    MAX_CONCURRENT_EXECUTIONS_PER_USER=2
+    MAX_CONCURRENT_EXPORTS=3
+    MAX_OUTPUT_COLUMNS=60
+    MAX_FILTER_NODES=100
+    MAX_FILTER_DEPTH=5
+    SLOW_EXECUTION_MS=10000
+
+    # ── Rate Limits ──────────────────────────────────────────────────────────
+    RATE_LIMIT_GLOBAL_PER_MIN=600
+    RATE_LIMIT_LOGIN_PER_IP_PER_5MIN=20
+
+Step 6.4 - Startup Validation Rules (Fail-Fast in NODE_ENV=production)
+  DataZen exits immediately with descriptive errors if ANY rule fails:
+    - APP_BASE_URL must start with https://
+    - CORS_ORIGINS must be explicit canonical https:// origin(s), NO '*', NO
+      'null', NO trailing slash/path/query, NO localhost/127.0.0.1
+    - TRUST_PROXY must be a hop count (e.g. 1) or proxy subnet, NOT 'true',
+      '0.0.0.0/0', '::/0', or '*'
+    - ORACLE_POOL_MAX > MAX_CONCURRENT_EXECUTIONS + ORACLE_METADATA_RESERVE
+      (e.g., 20 > 10 + 5)
+    - MAX_ROWS_EXPORT >= MAX_ROWS_GRID and MAX_PAGE_SIZE <= MAX_ROWS_GRID
+    - ORACLE_REPORT_USER and ORACLE_REPORT_PASSWORD must be set together
+    - ORACLE_PASSWORD / ORACLE_REPORT_PASSWORD must NOT be 'change_me' or 'tiger'
+    - SESSION_SECRET & DOWNLOAD_TOKEN_SECRET: >= 64 chars, distinct, high
+      entropy, no 'change_me' / 'replace_with'
+    - SESSION_REFRESH_TTL_SEC <= SESSION_ABSOLUTE_TTL_SEC
+    - DEV_LOCAL_AUTH must be false in production
+    - When LDAP_ENABLED=true:
+        * Every LDAP_URL must be valid ldaps:// with hostname
+        * LDAP_ALLOW_PLAINTEXT must be false
+        * LDAP_BIND_DN, LDAP_BIND_PASSWORD (!= change_me), LDAP_USER_SEARCH_BASE
+        * LDAP_USER_FILTER must have balanced parentheses
+        * AD_TLS_CA_PATH must point to an existing readable file
+
+Step 6.5 - Run Migrations (if using Method A) & Bootstrap First SYS_ADMIN Group
+  cd C:\DataZen\app
+
+  # Apply V0001-V0021 + S0001 + S0003:
+  node --env-file=C:\DataZen\config\.env dist\database\migrate.js
+
+  # Remember: if you haven't run GTT grants for DZ_RPT_READER yet, run step [14]
+  # from Section 4.5 as SYSDBA right now!
+
+  # Bootstrap the initial SYS_ADMIN AD security group mapping:
+  $env:AD_GROUP_SID  = "S-1-5-21-XXXXXXXXXX-XXXXXXXXXX-XXXXXXXXXX-XXXX"
+  $env:AD_GROUP_NAME = "DataZen-SysAdmins"
+  $env:AD_GROUP_DN   = "CN=DataZen-SysAdmins,OU=DataZen Groups,DC=corp,DC=local"
+  node --env-file=C:\DataZen\config\.env dist\scripts\bootstrap-ad-group.js
+
+
+================================================================================
+PART 7 : TLS CERTIFICATE, INTERNAL OFFICE DNS & NGINX REVERSE PROXY
+================================================================================
+
+Step 7.1 - Configure Internal DNS (Office LAN & VPN Split-Tunnel)
+  In Windows DNS Manager (on your internal DNS server):
+    1. Create an A record in forward lookup zone `corp.local`:
+         Name       : datazen
+         IP Address : <WINDOWS_SERVER_STATIC_LAN_IP>  (e.g., 10.10.20.50)
+    2. Confirm office VPN split-tunnel DNS resolves `datazen.corp.local` too.
+    3. Verify from an employee laptop on LAN and VPN:
+         Resolve-DnsName datazen.corp.local
+
+Step 7.2 - Obtain Server HTTPS Certificate (Internal Corporate CA)
+  Generate a certificate for FQDN `datazen.corp.local` with Subject Alternative
+  Name (SAN): DNS:datazen.corp.local (trusted automatically by domain-joined
+  PCs via Group Policy).
+  Export:
+    - Full-chain certificate (server cert + intermediate CA) ->
+      C:\nginx\certs\datazen.corp.local.crt (PEM)
+    - Unencrypted private key ->
+      C:\nginx\certs\datazen.corp.local.key (PEM)
+
+  If converting from a .pfx exported from AD CS / MMC:
+    openssl pkcs12 -in datazen.pfx -clcerts -nokeys -out C:\nginx\certs\datazen.corp.local.crt
+    openssl pkcs12 -in datazen.pfx -nocerts -nodes -out C:\nginx\certs\datazen.corp.local.key
+
+  Verify key matches certificate:
+    openssl x509 -noout -modulus -in C:\nginx\certs\datazen.corp.local.crt | openssl md5
+    openssl rsa  -noout -modulus -in C:\nginx\certs\datazen.corp.local.key | openssl md5
+    (Both MD5 hashes must match.)
+
+Step 7.3 - Configure Nginx (deploy/nginx-intranet.conf)
+  Copy C:\DataZen\app\deploy\nginx-intranet.conf to C:\nginx\conf\nginx.conf
+  (wrapped inside `events {}` and `http {}` blocks — or `include` it inside
+  http {} of C:\nginx\conf\nginx.conf!).
+
+  Key settings already configured in deploy/nginx-intranet.conf:
+    - HTTP 80 redirects permanently to https://datazen.corp.local$request_uri
+    - listen 443 ssl; http2 on; (Nginx >= 1.25.1 syntax)
+    - TLSv1.2 & TLSv1.3 only, modern AEAD ssl_ciphers, ssl_session_tickets off
+    - HSTS (max-age=31536000; includeSubDomains) + X-Content-Type-Options: nosniff
+    - client_max_body_size 5m
+    - /auth/login       : rate-limited (10r/m, burst=10), 30s timeout
+    - /reports/*/execute: proxy_read_timeout 150s (exceeds QUERY_TIMEOUT_SEC=120)
+    - /exports/download & /api/: proxy_buffering off, proxy_request_buffering off,
+                                 proxy_read_timeout 900s (matches EXPORT_TIMEOUT_SEC)
+    - X-Forwarded-For & X-Forwarded-Proto passed cleanly to Express (TRUST_PROXY=1)
+
+  Test Nginx config before starting:
+    cd C:\nginx
+    .\nginx.exe -t
+  Expected: syntax is ok / test is successful.
+
+  Note on Nginx for Windows concurrency:
+    Nginx on Windows runs with a limited event loop (worker_connections). For
+    heavy (>150 concurrent streaming downloads) enterprise workloads, either
+    terminate TLS on a Linux Nginx box or use IIS ARR (Section 7.4).
+
+Step 7.4 - Alternative: IIS ARR Reverse Proxy
+  If your office standardizes on IIS instead of Nginx:
+    1. Install URL Rewrite 2.1 + Application Request Routing (ARR) 3.0.
+    2. Enable Server Proxy Settings -> Enable proxy.
+    3. Set Response buffer threshold (KB) = 0 (critical for streaming XLSX).
+    4. Set ARR Time-out (seconds) = 900.
+    5. Bind HTTPS certificate for `datazen.corp.local` on port 443.
+    6. Forward all traffic to http://127.0.0.1:3000 with X-Forwarded-Proto=https
+       and X-Forwarded-For={REMOTE_ADDR}.
+
+Step 7.5 - VPN NAT / Shared Office IP Rate-Limit Note
+  If all 100+ employees connect through a single office NAT / VPN gateway IP,
+  `limit_req zone=dz_login rate=10r/m` and `RATE_LIMIT_LOGIN_PER_IP_PER_5MIN=20`
+  may throttle morning login spikes from legitimate users sharing one IP.
+  Tune both carefully after measuring concurrent morning sign-ins (e.g.,
+  rate=30r/m burst=30 in Nginx, RATE_LIMIT_LOGIN_PER_IP_PER_5MIN=60 in .env),
+  keeping DataZen's per-(username, IP) 5-fail/15m throttle enabled.
+
+
+================================================================================
+PART 8 : RUNNING DATAZEN AS A PERSISTENT WINDOWS SERVICE (AUTO-START)
+================================================================================
+
+Step 8.1 - Option A: PM2 (deploy/ecosystem.config.cjs)
+  Install PM2 globally:
+    npm install -g pm2
+
+  Verify C:\DataZen\app\deploy\ecosystem.config.cjs:
+    - exec_mode: "fork", instances: 1
+    - max_memory_restart: "2200M" (above --max-old-space-size=1536)
+    - node_args: "--max-old-space-size=1536 --max-http-header-size=131072 --env-file=C:\\DataZen\\config\\.env"
+    - UV_THREADPOOL_SIZE: "32" (critical for async crypto/DNS/file I/O)
+
+  Start & save:
+    pm2 start C:\DataZen\app\deploy\ecosystem.config.cjs --env production
+    pm2 save
+    pm2 status
+    pm2 logs datazen-v2 --lines 50
+
+  IMPORTANT: `pm2 save` alone does NOT auto-start after a Windows reboot.
+  Install `pm2-windows-service` or use NSSM (Option B below), and ALWAYS test
+  with a real server reboot before announcing go-live.
+
+Step 8.2 - Option B: NSSM Native Windows Service (Recommended on Windows)
+  1. Download NSSM (nssm.cc) and place nssm.exe in C:\tools\nssm.exe.
+  2. Run in elevated PowerShell:
+
+       C:\tools\nssm.exe install DataZenV2 "C:\Program Files\nodejs\node.exe" `
+         "--max-old-space-size=1536 --max-http-header-size=131072 --env-file=C:\DataZen\config\.env dist\src\server.js"
+       C:\tools\nssm.exe set DataZenV2 AppDirectory "C:\DataZen\app"
+       C:\tools\nssm.exe set DataZenV2 AppEnvironmentExtra "NODE_ENV=production" "UV_THREADPOOL_SIZE=32"
+       C:\tools\nssm.exe set DataZenV2 AppStdout "C:\DataZen\logs\datazen-out.log"
+       C:\tools\nssm.exe set DataZenV2 AppStderr "C:\DataZen\logs\datazen-err.log"
+       C:\tools\nssm.exe set DataZenV2 AppRotateFiles 1
+       C:\tools\nssm.exe set DataZenV2 AppRotateBytes 52428800
+       C:\tools\nssm.exe set DataZenV2 ObjectName "CORP\svc_datazen" "<SVC_DATAZEN_WIN_PASSWORD>"
+       C:\tools\nssm.exe set DataZenV2 Start SERVICE_AUTO_START
+       Start-Service DataZenV2
+
+  Also register Nginx as a Windows Service via NSSM:
+    C:\tools\nssm.exe install NginxDataZen "C:\nginx\nginx.exe"
+    C:\tools\nssm.exe set NginxDataZen AppDirectory "C:\nginx"
+    C:\tools\nssm.exe set NginxDataZen Start SERVICE_AUTO_START
+    Start-Service NginxDataZen
+
+Step 8.3 - Windows File & Certificate ACL Hardening
+  Run as Administrator after creating all files:
+
+    # Restrict .env & CA cert: only svc_datazen (Read), Admins & SYSTEM (Full)
+    icacls "C:\DataZen\config\.env" /inheritance:r `
+      /grant "CORP\svc_datazen:(R)" "BUILTIN\Administrators:(F)" "NT AUTHORITY\SYSTEM:(F)"
+    icacls "C:\DataZen\config\corp-root-ca.pem" /inheritance:r `
+      /grant "CORP\svc_datazen:(R)" "BUILTIN\Administrators:(F)" "NT AUTHORITY\SYSTEM:(F)"
+
+    # Restrict TLS private key: Admins & SYSTEM only (Nginx service runs as SYSTEM/Admin)
+    icacls "C:\nginx\certs\datazen.corp.local.key" /inheritance:r `
+      /grant "BUILTIN\Administrators:(F)" "NT AUTHORITY\SYSTEM:(F)"
+
+    # Grant Read/Execute on app directory, Modify on logs only
+    icacls "C:\DataZen\app" /grant "CORP\svc_datazen:(OI)(CI)(RX)"
+    icacls "C:\DataZen\logs" /grant "CORP\svc_datazen:(OI)(CI)(M)"
+
+
+================================================================================
+PART 9 : SCHEDULED MAINTENANCE, RETENTION & AUTOMATED HEALTHCHECKS
+================================================================================
+
+Step 9.1 - Windows Task Scheduler Jobs
+  Both scripts are pre-compiled in dist/ (NO tsx or devDependencies needed):
+
+    # 1. Healthcheck every 5 minutes (checks http://127.0.0.1:3000/api/ready)
+    schtasks /Create /TN "DataZen-Healthcheck" `
+      /TR "\"C:\Program Files\nodejs\node.exe\" C:\DataZen\app\dist\deploy\healthcheck.js" `
+      /SC MINUTE /MO 5 /RU "CORP\svc_datazen" /RP "<SVC_PASSWORD>" /F
+
+    # 2. Nightly DB retention cleanup at 02:00 (batched deletes: executions
+    #    excl. RUNNING, audit events, login attempts, expired sessions & tokens)
+    schtasks /Create /TN "DataZen-Retention" `
+      /TR "\"C:\Program Files\nodejs\node.exe\" --env-file=C:\DataZen\config\.env C:\DataZen\app\dist\scripts\retention.js" `
+      /SC DAILY /ST 02:00 /RU "CORP\svc_datazen" /RP "<SVC_PASSWORD>" /F
+
+  Note: Test each task once manually via Task Scheduler or PowerShell:
+    node C:\DataZen\app\dist\deploy\healthcheck.js
+    node --env-file=C:\DataZen\config\.env C:\DataZen\app\dist\scripts\retention.js
+
+Step 9.2 - Execution Audit Excel Files Retention (Admin UI)
+  DataZen saves Execution Input/Output .xlsx audit artifacts under:
+    C:\DataZen\logs\audit-artifacts\
+
+  DataZen runs an hourly background cleanup automatically using the setting
+  AUDIT_ARTIFACT_RETENTION_DAYS (default: 30 days; 0 disables auto-delete).
+  Admins can adjust this setting or manually delete files by date range under:
+    Administration -> Audit & Ops -> Audit (/admin/audit)
+
+Step 9.3 - Maintenance Mode
+  Under Administration -> System (/admin/system), SYS_ADMIN can toggle
+  Maintenance Mode ON/OFF. Enabling it atomically revokes all active non-admin
+  sessions, clears the session cache, and permits only administrators to sign in.
+
+
+================================================================================
+PART 10 : FIRST LOGIN, POST-DEPLOY VERIFICATION & OFFICE ROLLOUT CHECKLIST
+================================================================================
+
+  [ ] 1. Health & Readiness (from server and from office PC):
+         Invoke-RestMethod https://datazen.corp.local/api/health
+         -> { status: "ok" }
+         Invoke-RestMethod https://datazen.corp.local/api/ready
+         -> { ready: true }
+
+  [ ] 2. Security Headers & Auth Enforcement:
+         - Opening https://datazen.corp.local/reports without login redirects
+           302 -> /login?next=%2Freports
+         - Direct http://10.10.20.50:3000 from another PC is BLOCKED by firewall
+           and loopback binding.
+         - Browser DevTools shows Secure, HttpOnly, SameSite=Lax on dz_at/dz_rt,
+           and CSP header with script-src 'self'.
+         - Check logs: confirm ZERO plaintext Set-Cookie/JWT/refresh tokens appear.
+
+  [ ] 3. First SYS_ADMIN Sign-In:
+         - Open https://datazen.corp.local/login from an office PC.
+         - Sign in with a user inside DataZen-SysAdmins.
+         - Confirm Dashboard and Administration menu appear.
+
+  [ ] 4. Map Remaining AD Groups in Admin UI:
+         - Go to Administration -> Users & Roles -> AD Groups (/admin/directory).
+         - Map DataZen-Users        -> USER
+         - Map DataZen-ReportAdmins -> REPORT_ADMIN
+         - Map DataZen-Auditors     -> AUDITOR
+
+  [ ] 5. Register Data Sources:
+         - Go to Administration -> Data Sources (/admin/datasources).
+         - Register each approved Oracle view/table (granted to both DZAPP
+           and DZ_RPT_READER) and click Register & Introspect.
+
+  [ ] 6. Create, Configure & Publish a Test Report:
+         - Go to Administration -> Manage Reports (/admin/reports).
+         - Build a SQL or Visual report, mark any sensitive columns IS_SENSITIVE,
+           set Access Mode (Restricted / Unrestricted), grant role permissions,
+           and publish v1.
+
+  [ ] 7. Verify Role Separation (Standard User & Auditor):
+         - Sign in as a DataZen-Users member:
+             * Sees Home (Reports, My Templates, Execution History) only.
+             * Can run permitted reports, save/open templates, export XLSX/CSV/JSON.
+             * CANNOT see Dashboard, Admin pages, restricted reports, or sensitive
+               columns.
+         - Sign in as a DataZen-Auditors member:
+             * Sees Sign-In Log (/admin/signins) and audit views allowed by role.
+             * CANNOT cancel executions or access restricted report data.
+
+  [ ] 8. Reboot Persistence Test:
+         - Reboot the Windows Server and confirm DataZenV2, NginxDataZen,
+           /api/ready, and login all come back automatically with zero manual steps.
+
+  [ ] 9. Verify VPN Access:
+         - Test login, report paging, and a streaming XLSX export over office VPN.
+
+
+================================================================================
+PART 11 : ADVANCED OPERATIONS (BACKUPS, UPGRADES, ROTATION, V1 CUTOVER)
+================================================================================
+
+11.1 Oracle Data Pump Backups & Restore Test
+  Schedule nightly exports of DZAPP metadata (adjust directory object & creds):
+    expdp DZAPP/"<PASSWORD>"@<ORACLE_HOST>:1521/<PDB_SERVICE> `
+      SCHEMAS=DZAPP DIRECTORY=DATA_PUMP_DIR `
+      DUMPFILE=dzapp_%U.dmp LOGFILE=dzapp_exp.log COMPRESSION=ALL
+
+  Also back up:
+    - C:\DataZen\config\.env (encrypted offline vault / password manager)
+    - C:\DataZen\config\corp-root-ca.pem & C:\nginx\certs\*
+    - Perform a quarterly restore drill into a non-prod PDB.
+
+11.2 Upgrade & Rollback Procedure
+  1. Enable Maintenance Mode under /admin/system (or stop service).
+  2. Back up C:\DataZen\app to C:\DataZen\backups\app_prev_<date> and run expdp.
+  3. Extract new release zip into C:\DataZen\app (do NOT overwrite C:\DataZen\config\.env).
+  4. Run `npm ci --omit=dev`.
+  5. Check pending migrations:
+       node --env-file=C:\DataZen\config\.env dist\database\migrate.js --status
+     Apply migrations:
+       node --env-file=C:\DataZen\config\.env dist\database\migrate.js
+  6. Restart DataZenV2 service, check /api/ready and login smoke test.
+  7. Disable Maintenance Mode.
+  Rollback: Stop service, restore C:\DataZen\backups\app_prev_<date> (and DB
+  dump if a destructive migration ran), restart service.
+
+11.3 Secret & Password Rotation Checklist
+  - Rotate SESSION_SECRET / DOWNLOAD_TOKEN_SECRET quarterly or immediately on
+    suspected exposure (forces all users to sign in again; zero data loss).
+  - Rotate DZAPP / DZ_RPT_READER / svc-datazen passwords per security policy,
+    update C:\DataZen\config\.env, and restart DataZenV2.
+  - Note on Git Hygiene: If config/dev-users.json or any credentials were ever
+    committed to Git history, purge history (e.g. `git filter-repo`) and rotate
+    every credential that ever appeared in that file.
+
+11.4 Optional: v1 (RPTAPP) -> v2 (DZAPP) Cutover
+  1. Reconcile legacy v1 users against AD (writes docs\cutover-user-map.md):
+       $env:V1_SCHEMA = "RPTAPP"
+       node --env-file=C:\DataZen\config\.env dist\database\scripts\reconcile-v1-users.js
+  2. Put v1 in read-only mode and take an expdp backup of RPTAPP.
+  3. Migrate reports, versions, templates, favorites & permissions (password
+     hashes are NEVER copied):
+       $env:V1_SCHEMA = "RPTAPP"
+       node --env-file=C:\DataZen\config\.env dist\database\scripts\migrate-from-v1.js
+  4. Re-introspect all Data Sources and re-describe migrated SQL versions.
+  5. Keep v1 read-only for 2 weeks before decommissioning.
+
+11.5 Load Testing & Capacity Tuning
+  Run against staging/pre-prod with 25-50 simulated users:
+    $env:LOAD_BASE_URL = "https://datazen.corp.local"
+    $env:LOAD_COOKIE   = "<SESSION_COOKIE>"
+    $env:LOAD_CSRF     = "<CSRF_TOKEN>"
+    $env:LOAD_REPORT_ID = "<REPORT_UUID>"
+    node dist\scripts\load-test.js
+
+  Tuning levers in .env:
+    - MAX_CONCURRENT_EXECUTIONS (default 10; keep ORACLE_POOL_MAX > exec + 5)
+    - MAX_CONCURRENT_EXECUTIONS_PER_USER (default 2)
+    - MAX_CONCURRENT_EXPORTS (default 3)
+    - ORACLE_POOL_MAX (applies independently to BOTH pools!)
+
+11.6 Monitoring & Log Inspection
+  Logs are structured Pino JSON (C:\DataZen\logs\datazen-out.log & err.log):
+    - Search by `requestId` (users see this reference ID on error screens).
+    - Alert on: HTTP 5xx spikes, `ORACLE_UNAVAILABLE`, `LDAP_UNAVAILABLE`,
+      `SESSION_REUSE_DETECTED`, repeated `AUTH_THROTTLED`, /api/ready != 200.
+    - Confirmed safe: Set-Cookie, Authorization, Cookie, x-dz-csrf, secrets,
+      and query params (token, id, code, secret, password, api_key, csrf,
+      session) are automatically redacted in logs.
+
+
+================================================================================
+PART 12 : COMPLETE TROUBLESHOOTING GUIDE
+================================================================================
+
+Symptom / Error                           Cause & Fix
+----------------------------------------  --------------------------------------
+Invalid environment configuration on boot Read the exact missing/invalid rule
+                                          printed to stderr (Section 6.4).
+
+AD_TLS_CA_PATH must point to an existing  Check file path, PEM format, and
+readable CA certificate file              read ACL for CORP\svc_datazen.
+
+LDAP_UNAVAILABLE / HTTP 503 on login      Port 636 blocked, expired DC TLS cert,
+                                          DC SAN mismatch, wrong CA chain, or
+                                          bad LDAP_BIND_PASSWORD. Re-run Step
+                                          5.5 / 5.6 from the server.
+
+AD sub-code 525                           User not found in LDAP_USER_SEARCH_BASE.
+AD sub-code 52e                           Wrong password (check svc-datazen
+                                          password if happening for ALL users).
+AD sub-code 532                           User domain password expired.
+AD sub-code 533                           User AD account disabled.
+AD sub-code 773                           User must change AD password first.
+AD sub-code 775                           User AD account locked out in AD.
+
+AUTH_NOT_ENTITLED after valid AD login    User has no mapped AD group SID in
+                                          DZ_AD_GROUP_ROLE_MAPPINGS. Run Step
+                                          6.5 or map group in /admin/directory.
+
+AUTH_THROTTLED / HTTP 429 on login        5+ failed attempts from same IP for
+                                          that user in 15 min, OR shared VPN NAT
+                                          hit IP rate limit (see Section 7.5).
+
+AUTH_IDENTITY_CONFLICT on login           AD objectGUID changed or V1-PENDING
+                                          row has missing/mismatched EMAIL.
+                                          Verify user in /admin/users.
+
+ORA-00942 on Data Source or Report run    DZAPP or DZ_RPT_READER is missing
+                                          GRANT SELECT on the target view/table
+                                          (Section 4.4) or GTT synonym (Step 14).
+
+ORA-01017 invalid username/password       Check ORACLE_USER/PASSWORD and
+                                          ORACLE_REPORT_USER/PASSWORD in .env.
+
+ORA-12514 / NJS-510 listener error        Check ORACLE_HOST, ORACLE_PORT,
+                                          ORACLE_SERVICE (use PDB service name,
+                                          NOT SID or CDB$ROOT).
+
+ORA-20001 / 20002 / 20003 on SQL update   Expected immutability protection on
+                                          PUBLISHED/SUPERSEDED/ARCHIVED versions.
+                                          Clone a new DRAFT version to edit.
+
+Warning: EXECUTE privilege on DBMS_LOCK   Harmless warning during migrate.js;
+is absent; falling back to sentinel lock  grant EXECUTE ON SYS.DBMS_LOCK TO DZAPP
+                                          to silence and enable advisory locks.
+
+Fonts/CSS look broken (404 /woff2)        Verify public\fonts\*.woff2 exists
+                                          inside C:\DataZen\app\public\fonts\.
+
+Large XLSX export times out at 60-120s    Verify Nginx /exports/download block
+                                          has proxy_buffering off and
+                                          proxy_read_timeout 900s (Section 7.3).
+
+POST /auth/login returns HTTP 403 CSRF    Check APP_BASE_URL and CORS_ORIGINS
+                                          match exact https://FQDN users type
+                                          in the browser (no trailing slash).
+
+================================================================================
+END OF DATAZEN V2 DEPLOYMENT GUIDE
+================================================================================

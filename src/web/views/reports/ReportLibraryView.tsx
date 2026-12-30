@@ -6,6 +6,7 @@ import type { ReportListItem } from "../../../server/repositories/reportRepo.js"
 export function ReportLibraryView(props: {
   reports: ReportListItem[];
   canCreate: boolean;
+  canManageAdmin?: boolean;
   search?: string;
   category?: string;
   categories?: string[];
@@ -125,7 +126,7 @@ export function ReportLibraryView(props: {
                           Run
                         </a>
                       ) : null}
-                      {props.canCreate ? (
+                      {props.canCreate && r.canEdit ? (
                         <>
                           <a
                             href={`/reports/${esc(r.reportId)}/${r.currentReportMode === "VISUAL" ? "build-visual" : "build-sql"}`}
@@ -133,12 +134,14 @@ export function ReportLibraryView(props: {
                           >
                             Edit
                           </a>
-                          <a
-                            href={`/admin/reports/${esc(r.reportId)}`}
-                            class="px-2.5 py-1 rounded-lg border border-[var(--border-strong)] hover:bg-[var(--accent-050)] text-xs font-medium"
-                          >
-                            Manage
-                          </a>
+                          {props.canManageAdmin ? (
+                            <a
+                              href={`/admin/reports/${esc(r.reportId)}`}
+                              class="px-2.5 py-1 rounded-lg border border-[var(--border-strong)] hover:bg-[var(--accent-050)] text-xs font-medium"
+                            >
+                              Manage
+                            </a>
+                          ) : null}
                         </>
                       ) : null}
                     </td>

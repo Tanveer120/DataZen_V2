@@ -36,7 +36,8 @@ export function assertSessionAlive(session: ExecutionSession): void {
 
 export async function runWithExecutionSession<T>(
   session: ExecutionSession,
-  fn: () => Promise<T>
+  fn: () => Promise<T>,
+  onDirty?: (conn: oracledb.Connection) => void
 ): Promise<T> {
   const remainingMs = Math.max(100, session.deadlineMs - Date.now());
   const timer = setTimeout(() => {
@@ -44,10 +45,14 @@ export async function runWithExecutionSession<T>(
     session.broken = true;
     session.conn.break().catch(() => {});
   }, remainingMs);
+  timer.unref();
 
   try {
     return await sessionAls.run(session, fn);
   } finally {
     clearTimeout(timer);
+    if ((session.broken || session.timedOut || session.cancelled) && onDirty) {
+      onDirty(session.conn);
+    }
   }
 }

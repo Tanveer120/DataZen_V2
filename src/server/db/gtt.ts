@@ -13,6 +13,14 @@ export async function loadTextGtt(
   setRef: string,
   values: string[]
 ): Promise<number> {
+  for (const v of values) {
+    if (v.length === 0) {
+      throw validationError("Multi-value text list cannot contain empty values.");
+    }
+    if (Buffer.byteLength(v, "utf8") > 4000) {
+      throw validationError("Multi-value text item exceeds the 4000-byte Oracle limit.");
+    }
+  }
   let inserted = 0;
   for (let i = 0; i < values.length; i += BATCH_SIZE) {
     const chunk = values.slice(i, i + BATCH_SIZE).map((v) => [executionId, setRef, v]);
@@ -62,6 +70,18 @@ export async function truncateSessionGtts(conn: oracledb.Connection, executionId
   await conn.execute(`DELETE FROM DZ_TMP_NUMBER WHERE EXECUTION_ID = :1`, [executionId]);
   await conn.execute(`DELETE FROM DZ_TMP_DATE WHERE EXECUTION_ID = :1`, [executionId]);
   await conn.commit();
+}
+
+export async function truncateSessionGttsOrDestroy(
+  conn: oracledb.Connection,
+  executionId: string,
+  onDirty: (c: oracledb.Connection) => void
+): Promise<void> {
+  try {
+    await truncateSessionGtts(conn, executionId);
+  } catch {
+    onDirty(conn);
+  }
 }
 
 export async function prepareLargeMultiValueGtts(

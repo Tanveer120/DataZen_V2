@@ -20,18 +20,45 @@ describe("Phase 3 — Admin Identity, Self/Last-Admin Protection, RBAC & XSS", (
 
   it("protects the last active system administrator from being disabled", async () => {
     const { setUserAccessEnabled } = await import("../../src/server/services/adminIdentityService.js");
+    const admin1 = "11111111-1111-4111-8111-111111111111";
+    const admin2 = "22222222-2222-4222-8222-222222222222";
     const fakeConn = {
-      execute: vi.fn().mockResolvedValue({ rows: [{ CNT: 1 }] }),
+      execute: vi.fn(async (sql: string) => {
+        if (sql.includes("FROM DZ_USERS WHERE USER_ID = :1")) {
+          return { rows: [{ USER_ID: Buffer.from("22222222222242228222222222222222", "hex"), SAM_ACCOUNT_NAME: "admin2", APP_ENABLED: "Y" }] };
+        }
+        if (sql.includes("WHERE u.USER_ID = :1")) return { rows: [{ CNT: 1 }] };
+        if (sql.includes("COUNT(DISTINCT u.USER_ID)")) return { rows: [{ CNT: 0 }] };
+        return { rows: [], rowsAffected: 1 };
+      }),
       commit: vi.fn(),
     };
     await expect(
-      setUserAccessEnabled(fakeConn as never, "admin-1", "admin-2", false)
+      setUserAccessEnabled(fakeConn as never, admin1, admin2, false, undefined, { actorPermissions: ["user.manage", "role.manage"] })
     ).rejects.toThrow(/last active system administrator/i);
   });
 
   it("prevents stripping core permissions from SYS_ADMIN", async () => {
     const { updateRolePermissions } = await import("../../src/server/services/adminIdentityService.js");
-    const fakeConn = { execute: vi.fn(), commit: vi.fn() };
+    const fakeConn = {
+      execute: vi.fn(async (sql: string) => {
+        if (sql.includes("FROM DZ_ROLES r")) {
+          return {
+            rows: [
+              {
+                ROLE_ID: Buffer.from("0123456789abcdef0123456789abcdef", "hex"),
+                ROLE_CODE: "SYS_ADMIN",
+                IS_SYSTEM: "Y",
+                IS_ACTIVE: "Y",
+                PERMISSION_CODE: "role.manage",
+              },
+            ],
+          };
+        }
+        return { rows: [] };
+      }),
+      commit: vi.fn(),
+    };
     await expect(
       updateRolePermissions(fakeConn as never, "SYS_ADMIN", "01234567-89ab-cdef-0123-456789abcdef", ["report.run"])
     ).rejects.toThrow(/SYS_ADMIN must retain core permission/);

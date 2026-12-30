@@ -6,10 +6,11 @@ export interface LoginViewProps {
   next?: string;
   reason?: string;
   maintenanceMode?: boolean;
+  loginCsrf?: string;
 }
 
-export function LoginView({ error, next = "/", reason, maintenanceMode }: LoginViewProps) {
-  const safeNext = next.startsWith("/") && !next.startsWith("//") ? next : "/";
+export function LoginView({ error, next = "/", reason, maintenanceMode, loginCsrf }: LoginViewProps) {
+  const safeNext = next.startsWith("/") && !next.startsWith("//") && !next.includes("\\") ? next : "/";
   const banner =
     reason === "maintenance" || maintenanceMode
       ? "DataZen is currently in Maintenance Mode. Only administrators can sign in."
@@ -45,6 +46,7 @@ export function LoginView({ error, next = "/", reason, maintenanceMode }: LoginV
 
         <form method="post" action="/auth/login" class="space-y-4">
           <input type="hidden" name="next" value={safeNext} />
+          {loginCsrf ? <input type="hidden" name="_csrf" value={loginCsrf} /> : null}
           <div>
             <label for="username" class="block text-xs font-semibold text-[var(--ink-700)] mb-1">
               Domain Username

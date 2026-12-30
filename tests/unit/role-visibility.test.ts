@@ -8,6 +8,7 @@ import { AdminReportDetailView } from "../../src/web/views/admin/AdminReportsVie
 describe("Role Creation, AD User Mapping & Role-Scoped Report Visibility", () => {
   it("creates custom roles like OPS and SALES and validates role codes", async () => {
     const execute = vi.fn(async (sql: string) => {
+      if (sql.includes("FROM DZ_PERMISSIONS")) return { rows: [{ PERMISSION_CODE: "report.run" }] };
       if (sql.includes("SELECT COUNT(*)")) return { rows: [{ CNT: 0 }] };
       return { rowsAffected: 1 };
     });
@@ -26,6 +27,7 @@ describe("Role Creation, AD User Mapping & Role-Scoped Report Visibility", () =>
       roleName: "Operations Team",
       description: "OPS Reports",
       permissionCodes: ["report.run"],
+      actorPermissions: ["role.manage", "report.run"],
     });
     expect(roleId).toMatch(/^[0-9a-f-]{36}$/);
     expect(execute).toHaveBeenCalledWith(
@@ -63,7 +65,8 @@ describe("Role Creation, AD User Mapping & Role-Scoped Report Visibility", () =>
     const allReports = [
       { reportId: opsRptId, name: "OPS Report" },
       { reportId: salesRptId, name: "Sales Report" },
-      { reportId: openRptId, name: "General Report" },
+      { reportId: openRptId, name: "General Report", isRestricted: false },
+      { reportId: "44444444-4444-4444-8444-444444444444", name: "Restricted Report", isRestricted: true },
     ];
 
     const opsVisible = await filterVisibleReportsForUser(conn as never, allReports, {

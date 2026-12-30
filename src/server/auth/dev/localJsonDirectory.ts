@@ -6,7 +6,8 @@ import { newUuidRaw } from "../../db/raw.js";
 
 export interface DevUserRecord {
   username: string;
-  password: string;
+  passwordHash?: string;
+  password?: string;
   displayName: string;
   email?: string;
   department?: string;
@@ -16,27 +17,51 @@ export interface DevUserRecord {
   roles: string[];
 }
 
-function timingSafeEqualsString(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.length !== bufB.length) {
-    crypto.timingSafeEqual(bufA, bufA);
-    return false;
+export function hashDevPassword(password: string, saltHex = crypto.randomBytes(16).toString("hex")): string {
+  const derived = crypto.scryptSync(password, Buffer.from(saltHex, "hex"), 64).toString("hex");
+  return `scrypt$${saltHex}$${derived}`;
+}
+
+function verifyDevPassword(password: string, record: DevUserRecord): boolean {
+  if (typeof record.passwordHash === "string" && record.passwordHash.startsWith("scrypt$")) {
+    const parts = record.passwordHash.split("$");
+    if (parts.length !== 3) return false;
+    const [, saltHex, hashHex] = parts as [string, string, string];
+    if (!saltHex || !hashHex || !/^[0-9a-f]+$/i.test(hashHex)) return false;
+    const derived = crypto.scryptSync(password, Buffer.from(saltHex, "hex"), 64);
+    const expected = Buffer.from(hashHex, "hex");
+    return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
   }
-  return crypto.timingSafeEqual(bufA, bufB);
+  if (process.env.NODE_ENV === "test" && typeof record.password === "string" && record.password.length > 0) {
+    const bufA = Buffer.from(password, "utf8");
+    const bufB = Buffer.from(record.password, "utf8");
+    if (bufA.length !== bufB.length) {
+      crypto.timingSafeEqual(bufA, bufA);
+      return false;
+    }
+    return crypto.timingSafeEqual(bufA, bufB);
+  }
+  return false;
+}
+
+function assertDevAuthPermitted(): void {
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("LocalJsonDirectoryAdapter is forbidden in production.");
+  }
+  if (process.env.NODE_ENV !== "test" && process.env.DEV_LOCAL_AUTH !== "true") {
+    throw new Error("LocalJsonDirectoryAdapter requires explicit DEV_LOCAL_AUTH=true.");
+  }
 }
 
 /**
  * Dev-only DirectoryPort backed by a local JSON file (`config/dev-users.json`).
- * Strictly disabled in production or when LDAP_ENABLED=true.
+ * Strictly disabled in production, when LDAP_ENABLED=true, or without explicit DEV_LOCAL_AUTH=true.
  */
 export class LocalJsonDirectoryAdapter implements DirectoryPort {
   private readonly jsonPath: string;
 
   constructor(jsonPath: string) {
-    if (process.env.NODE_ENV === "production") {
-      throw new Error("LocalJsonDirectoryAdapter is forbidden in production.");
-    }
+    assertDevAuthPermitted();
     this.jsonPath = jsonPath;
   }
 
@@ -47,12 +72,10 @@ export class LocalJsonDirectoryAdapter implements DirectoryPort {
   }
 
   async authenticate(username: string, password: string): Promise<DirectoryAuthResult> {
-    if (process.env.NODE_ENV === "production") {
-      throw new Error("LocalJsonDirectoryAdapter is forbidden in production.");
-    }
+    assertDevAuthPermitted();
     const sam = username.trim().toLowerCase();
     const user = this.loadUsers().find((u) => u.username.toLowerCase() === sam);
-    if (!user || !timingSafeEqualsString(password, user.password)) {
+    if (!user || !password || !verifyDevPassword(password, user)) {
       return {
         ok: false,
         httpStatus: 401,
@@ -81,15 +104,15 @@ export class LocalJsonDirectoryAdapter implements DirectoryPort {
 }
 
 /**
- * In local dev mode (non-prod, LDAP_ENABLED=false), ensures DZ_USER_ROLE_OVERRIDES
- * has GRANT rows matching the roles declared in config/dev-users.json.
+ * Test-only helper that inserts DEV_ROLE:* overrides into DZ_USER_ROLE_OVERRIDES.
+ * Refuses to run outside automated tests so dev roles never persist into production DBs.
  */
 export async function syncDevUserRoleOverrides(
   conn: oracledb.Connection,
   userIdRaw: Buffer,
   groupSids: string[]
 ): Promise<void> {
-  if (process.env.NODE_ENV === "production") return;
+  if (process.env.NODE_ENV !== "test") return;
   const roleCodes = groupSids
     .filter((s) => s.startsWith("DEV_ROLE:"))
     .map((s) => s.slice("DEV_ROLE:".length).toUpperCase());

@@ -16,15 +16,17 @@ beforeAll(() => {
 
 describe("Phase 8 — Streaming Excel Export, Formula Neutralization & Download Tokens", () => {
   it("generates single-use JWT download tokens and rejects replay or tampering", () => {
+    const rId = "11111111-1111-4111-8111-111111111111";
+    const uId = "22222222-2222-4222-8222-222222222222";
     const token = generateDownloadToken({
-      reportId: "r1",
-      userId: "u1",
+      reportId: rId,
+      userId: uId,
       username: "jsmith",
       isAdmin: false,
       selectedColumns: ["POLICY_NO"],
     });
     const first = consumeDownloadToken(token);
-    expect(first?.reportId).toBe("r1");
+    expect(first?.reportId).toBe(rId);
     expect(consumeDownloadToken(token)).toBeNull();
     expect(consumeDownloadToken(token + "bad")).toBeNull();
   });

@@ -63,7 +63,6 @@ export function FilterRowPartial(props: {
       {selectedOp === "IN" || selectedOp === "NOT_IN" || selectedOp === "LARGE_LIST" ? (
         <textarea
           id={`filter-val-${props.index}`}
-          hx-preserve="true"
           name={`filters[${props.index}][value]`}
           rows="2"
           placeholder="Comma or newline separated values"
@@ -74,7 +73,6 @@ export function FilterRowPartial(props: {
       ) : opDef.arity !== "NONE" ? (
         <input
           id={`filter-val-${props.index}`}
-          hx-preserve="true"
           type={activeField.dataxDataType === "NUMBER" ? "number" : activeField.dataxDataType === "DATE" ? "date" : "text"}
           name={`filters[${props.index}][value]`}
           value={props.value ?? ""}
@@ -86,7 +84,6 @@ export function FilterRowPartial(props: {
       {opDef.arity === "TWO" ? (
         <input
           id={`filter-val2-${props.index}`}
-          hx-preserve="true"
           type={activeField.dataxDataType === "NUMBER" ? "number" : activeField.dataxDataType === "DATE" ? "date" : "text"}
           name={`filters[${props.index}][value2]`}
           value={props.value2 ?? ""}

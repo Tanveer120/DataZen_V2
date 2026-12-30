@@ -10,6 +10,8 @@ export function BrowseDataView(props: {
   columns?: DataSourceColumnRow[];
   sampleColumns?: string[];
   sampleRows?: Record<string, unknown>[];
+  sampleRequested?: boolean;
+  canSample?: boolean;
   canCreate?: boolean;
   csrfToken?: string;
   username?: string;
@@ -100,7 +102,19 @@ export function BrowseDataView(props: {
                 </SurfacePanel>
 
                 <SurfacePanel title="Sample Preview (First 20 Rows)">
-                  {!props.sampleRows || props.sampleRows.length === 0 ? (
+                  {!props.sampleRequested && (!props.sampleRows || props.sampleRows.length === 0) ? (
+                    <div class="flex items-center justify-between gap-4 py-2 text-xs text-[var(--ink-600)]">
+                      <span>Sample data is not queried automatically. Request a 20-row sample preview (audited).</span>
+                      {props.canSample ? (
+                        <a
+                          href={`/browse/${esc(props.selected.sourceId)}?sample=1`}
+                          class="px-3 py-1.5 rounded-lg dz-btn-primary text-xs font-medium shrink-0"
+                        >
+                          Load 20 Sample Rows
+                        </a>
+                      ) : null}
+                    </div>
+                  ) : !props.sampleRows || props.sampleRows.length === 0 ? (
                     <EmptyState title="Empty table" description="No rows returned." />
                   ) : (
                     <div class="overflow-x-auto max-h-96 border border-[var(--border)] rounded">

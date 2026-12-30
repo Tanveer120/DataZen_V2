@@ -11,9 +11,11 @@ MERGE INTO DZ_PERMISSIONS p USING (
   SELECT 'report.publish',          'Publish reports',            'REPORT' FROM DUAL UNION ALL
   SELECT 'report.archive',          'Archive reports',            'REPORT' FROM DUAL UNION ALL
   SELECT 'report.permission.manage','Manage report permissions',  'REPORT' FROM DUAL UNION ALL
+  SELECT 'report.access.all',       'Bypass report ACLs and hidden columns', 'REPORT' FROM DUAL UNION ALL
   SELECT 'report.run',              'Run permitted reports',      'REPORT' FROM DUAL UNION ALL
   SELECT 'template.manage.own',     'Manage own templates',       'REPORT' FROM DUAL UNION ALL
   SELECT 'execution.view.all',      'View all executions',        'AUDIT'  FROM DUAL UNION ALL
+  SELECT 'execution.cancel.all',    'Cancel any user execution',  'AUDIT'  FROM DUAL UNION ALL
   SELECT 'audit.view',              'View audit trail',           'AUDIT'  FROM DUAL UNION ALL
   SELECT 'settings.manage',         'Manage application settings','ADMIN'  FROM DUAL UNION ALL
   SELECT 'admin.surface',           'Access admin console',       'ADMIN'  FROM DUAL
@@ -46,7 +48,7 @@ MERGE INTO DZ_ROLE_PERMISSIONS rp USING (
     AND p.PERMISSION_CODE IN (
       'datasource.manage','report.create','report.edit.any','report.publish',
       'report.archive','report.permission.manage','report.run','template.manage.own',
-      'execution.view.all','admin.surface'
+      'execution.view.all','execution.cancel.all','admin.surface'
     )
 ) src ON (rp.ROLE_ID = src.ROLE_ID AND rp.PERMISSION_ID = src.PERMISSION_ID)
 WHEN NOT MATCHED THEN INSERT (ROLE_ID, PERMISSION_ID) VALUES (src.ROLE_ID, src.PERMISSION_ID);
@@ -65,6 +67,6 @@ MERGE INTO DZ_ROLE_PERMISSIONS rp USING (
   SELECT r.ROLE_ID, p.PERMISSION_ID
   FROM DZ_ROLES r, DZ_PERMISSIONS p
   WHERE UPPER(r.ROLE_CODE) = 'AUDITOR'
-    AND p.PERMISSION_CODE IN ('audit.view','execution.view.all','admin.surface')
+    AND p.PERMISSION_CODE IN ('audit.view','execution.view.all')
 ) src ON (rp.ROLE_ID = src.ROLE_ID AND rp.PERMISSION_ID = src.PERMISSION_ID)
 WHEN NOT MATCHED THEN INSERT (ROLE_ID, PERMISSION_ID) VALUES (src.ROLE_ID, src.PERMISSION_ID);

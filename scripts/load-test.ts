@@ -1,4 +1,6 @@
 import "dotenv/config";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 export interface LoadTestResult {
   concurrency: number;
@@ -102,7 +104,8 @@ export async function runLoadTest(opts: {
   };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1]!)).href;
+if (isMain) {
   const baseUrl = process.env.LOAD_BASE_URL ?? "http://127.0.0.1:3000";
   const cookieHeader = process.env.LOAD_COOKIE ?? "";
   const csrfToken = process.env.LOAD_CSRF ?? "";

@@ -44,15 +44,24 @@ export function resolveEffectivePermissions(
   };
 }
 
-interface CachedSessionState {
+export interface CachedSessionState {
+  userId?: string;
   appEnabled: boolean;
+  directoryDisabled: boolean;
   revoked: boolean;
+  expiresAtMs: number;
   permissionEpoch: number;
   permissions: string[];
   expiresAt: number;
 }
 
+const MAX_SESSION_CACHE_ENTRIES = 2000;
 const sessionCache = new Map<string, CachedSessionState>();
+let cacheGeneration = 0;
+
+export function getSessionCacheGeneration(): number {
+  return cacheGeneration;
+}
 
 export function getCachedSession(sid: string): CachedSessionState | null {
   const entry = sessionCache.get(sid);
@@ -64,18 +73,44 @@ export function getCachedSession(sid: string): CachedSessionState | null {
   return entry;
 }
 
-export function setCachedSession(sid: string, state: Omit<CachedSessionState, "expiresAt">, ttlSec = 60): void {
-  if (sessionCache.size >= 500) {
-    const firstKey = sessionCache.keys().next().value;
-    if (firstKey) sessionCache.delete(firstKey);
+export function setCachedSession(
+  sid: string,
+  state: Omit<CachedSessionState, "expiresAt">,
+  ttlSec = 15,
+  expectedGeneration?: number
+): void {
+  if (expectedGeneration !== undefined && expectedGeneration !== cacheGeneration) {
+    return;
   }
-  sessionCache.set(sid, { ...state, expiresAt: Date.now() + ttlSec * 1000 });
+  const now = Date.now();
+  if (sessionCache.size >= MAX_SESSION_CACHE_ENTRIES) {
+    for (const [k, v] of sessionCache) {
+      if (now >= v.expiresAt) sessionCache.delete(k);
+    }
+    if (sessionCache.size >= MAX_SESSION_CACHE_ENTRIES) {
+      const firstKey = sessionCache.keys().next().value;
+      if (firstKey) sessionCache.delete(firstKey);
+    }
+  }
+  sessionCache.set(sid, { ...state, expiresAt: now + ttlSec * 1000 });
 }
 
 export function invalidateCachedSession(sid: string): void {
+  cacheGeneration++;
   sessionCache.delete(sid);
 }
 
+export function invalidateCachedUserSessions(userId: string): void {
+  cacheGeneration++;
+  const normalized = userId.toLowerCase();
+  for (const [sid, entry] of sessionCache) {
+    if (!entry.userId || entry.userId.toLowerCase() === normalized) {
+      sessionCache.delete(sid);
+    }
+  }
+}
+
 export function clearAllSessionCache(): void {
+  cacheGeneration++;
   sessionCache.clear();
 }

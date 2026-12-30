@@ -1,6 +1,8 @@
+import crypto from "node:crypto";
 import type oracledb from "oracledb";
 import { withConnection } from "../db/pool.js";
 import { newUuidRaw, rawToUuid, uuidToRaw } from "../db/raw.js";
+import { getEnv } from "../config/env.js";
 import { getLogger } from "../config/logger.js";
 import { formatDateTime } from "../domain/dates/dateFormat.js";
 
@@ -25,9 +27,11 @@ export type AuditEventType =
   | "ADMIN_SETTING_UPDATED"
   | "REPORT_CREATED"
   | "REPORT_VERSION_SAVED"
+  | "REPORT_PREVIEW_EXECUTED"
   | "REPORT_PUBLISHED"
   | "REPORT_ARCHIVED"
   | "REPORT_PERMISSION_UPDATED"
+  | "DATA_SOURCE_BROWSED"
   | "REPORT_EXECUTED"
   | "REPORT_EXECUTION_FAILED"
   | "REPORT_EXECUTION_CANCELLED"
@@ -57,13 +61,68 @@ export interface AuditEventInput {
 }
 
 const SENSITIVE_KEY_RE =
-  /password|passwd|secret|token|jwt|cookie|authorization|bind|bindparams|parameters|filtervalues|credential|cacert|privatekey/i;
+  /api[-_]?key|session|csrf|refresh|auth|password|passwd|secret|token|jwt|cookie|authorization|bind|bindparams|parameters|filtervalues|credential|cacert|privatekey/i;
+
+const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/g;
+const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const QUERY_SECRET_RE = /([?&](?:token|id|secret|code|password|api_?key|_?csrf|session)=)[^&\s]+/gi;
+const MAX_DETAIL_JSON_BYTES = 32_768;
+
+const failedLoginWindow = new Map<string, { count: number; resetAt: number }>();
+
+function truncateUtf8Bytes(value: string | null | undefined, maxBytes: number): string | null {
+  if (!value) return null;
+  if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
+  const buf = Buffer.from(value, "utf8");
+  let end = maxBytes;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
+  return buf.subarray(0, end).toString("utf8");
+}
+
+export function hashUnknownPrincipal(username: string): string {
+  const secret = process.env.SESSION_SECRET || getEnv().SESSION_SECRET;
+  const hash = crypto.createHmac("sha256", secret).update(`unknown-principal:${username.trim().toLowerCase()}`, "utf8").digest("hex");
+  return `UNKNOWN_PRINCIPAL:${hash.slice(0, 12)}`;
+}
+
+export function shouldLogFailedLoginAudit(ip: string, principalKey: string): boolean {
+  const now = Date.now();
+  if (failedLoginWindow.size >= 10_000) {
+    let scanned = 0;
+    let deleted = false;
+    for (const [k, v] of failedLoginWindow) {
+      if (now >= v.resetAt) {
+        failedLoginWindow.delete(k);
+        deleted = true;
+        break;
+      }
+      if (++scanned >= 256) break;
+    }
+    if (!deleted) {
+      const oldestKey = failedLoginWindow.keys().next().value;
+      if (oldestKey) failedLoginWindow.delete(oldestKey);
+    }
+  }
+  const key = `${ip}|${principalKey}`;
+  const entry = failedLoginWindow.get(key);
+  if (!entry || now >= entry.resetAt) {
+    failedLoginWindow.set(key, { count: 1, resetAt: now + 60_000 });
+    return true;
+  }
+  entry.count += 1;
+  return entry.count <= 3;
+}
 
 export function redactAuditDetails(value: unknown, depth = 0): unknown {
   if (depth > 6) return "[TRUNCATED]";
   if (value === null || value === undefined) return value;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
   if (typeof value === "string") {
-    return value.length > 2000 ? `${value.slice(0, 2000)}...[TRUNCATED]` : value;
+    const scrubbed = value
+      .replace(JWT_RE, "[REDACTED_JWT]")
+      .replace(BEARER_RE, "Bearer [REDACTED]")
+      .replace(QUERY_SECRET_RE, "$1[REDACTED]");
+    return scrubbed.length > 2000 ? `${scrubbed.slice(0, 2000)}...[TRUNCATED]` : scrubbed;
   }
   if (typeof value !== "object") return value;
   if (Array.isArray(value)) {
@@ -83,10 +142,15 @@ export function redactAuditDetails(value: unknown, depth = 0): unknown {
 
 export async function insertAuditEvent(
   conn: oracledb.Connection,
-  input: AuditEventInput
+  input: AuditEventInput,
+  options: { commit?: boolean } = {}
 ): Promise<string> {
   const { uuid, raw } = newUuidRaw();
   const redacted = input.detail ? redactAuditDetails(input.detail) : null;
+  let detailStr = redacted ? JSON.stringify(redacted) : null;
+  if (detailStr && Buffer.byteLength(detailStr, "utf8") > MAX_DETAIL_JSON_BYTES) {
+    detailStr = JSON.stringify({ truncated: true, preview: detailStr.slice(0, 2000) });
+  }
 
   await conn.execute(
     `INSERT INTO DZ_AUDIT_EVENTS (
@@ -104,18 +168,20 @@ export async function insertAuditEvent(
       input.eventType,
       input.outcome ?? "SUCCESS",
       input.actorUserId ? uuidToRaw(input.actorUserId) : null,
-      input.actorUsername ?? null,
-      input.targetType ?? null,
-      input.targetId ?? null,
-      input.targetLabel ?? null,
-      redacted ? JSON.stringify(redacted) : null,
-      input.requestId ?? null,
+      truncateUtf8Bytes(input.actorUsername, 256),
+      truncateUtf8Bytes(input.targetType, 64),
+      truncateUtf8Bytes(input.targetId, 128),
+      truncateUtf8Bytes(input.targetLabel, 256),
+      detailStr,
+      truncateUtf8Bytes(input.requestId, 64),
       input.executionId ? uuidToRaw(input.executionId) : null,
-      input.ipAddress ?? null,
-      input.userAgent ? input.userAgent.slice(0, 500) : null,
+      truncateUtf8Bytes(input.ipAddress, 45),
+      truncateUtf8Bytes(input.userAgent, 512),
     ]
   );
-  await conn.commit();
+  if (options.commit !== false) {
+    await conn.commit();
+  }
   return uuid;
 }
 
@@ -175,8 +241,9 @@ export async function listAuditEvents(
     clauses.push(`OUTCOME = :${binds.length}`);
   }
   if (filter.actor) {
-    binds.push(`%${filter.actor.toUpperCase()}%`);
-    clauses.push(`UPPER(NVL(ACTOR_USERNAME, '')) LIKE :${binds.length}`);
+    const escaped = filter.actor.toUpperCase().replace(/[\\%_]/g, "\\$&");
+    binds.push(`%${escaped}%`);
+    clauses.push(`UPPER(NVL(ACTOR_USERNAME, '')) LIKE :${binds.length} ESCAPE '\\'`);
   }
 
   const limit = Math.min(200, Math.max(1, filter.limit ?? 100));

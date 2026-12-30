@@ -1,13 +1,17 @@
 import { Router, type Request, type Response } from "express";
-import { withConnection } from "../../server/db/pool.js";
+import { withConnection, withReportConnection } from "../../server/db/pool.js";
 import { renderSvgChartHtml, type ChartViewMode } from "../../server/domain/charts/svgChart.js";
-import { authenticatePage, authorize, isAdminPermissions } from "../../server/middleware/authenticate.js";
-import { authzError } from "../../server/domain/errors/AppError.js";
+import { authenticatePage, authorize, isDataAdminPermissions } from "../../server/middleware/authenticate.js";
+import { AppError, authzError, notFoundError } from "../../server/domain/errors/AppError.js";
 import { formatCellValue } from "../../server/domain/dates/dateFormat.js";
 import { safeErrorMessage } from "../../server/db/errorMapper.js";
 import * as reportRepo from "../../server/repositories/reportRepo.js";
 import { getUserEffectiveRoleIds } from "../../server/services/reportLifecycleService.js";
-import { executeUserReport } from "../../server/services/runnerService.js";
+import {
+  prepareUserReportExecution,
+  executePreparedUserReport,
+  recordUserReportExecutionOutcome,
+} from "../../server/services/runnerService.js";
 import {
   addCardToDashboard,
   createDashboard,
@@ -20,7 +24,7 @@ import { esc } from "../views/html.js";
 
 export function createDashboardsRouter(): Router {
   const router = Router();
-  router.use("/dashboards", authenticatePage, authorize("admin.surface"));
+  router.use("/dashboards", authenticatePage, authorize("admin.surface", "report.run"));
 
   router.get("/dashboards", async (req: Request, res: Response) => {
     res.setHeader("Cache-Control", "private, no-store");
@@ -47,15 +51,15 @@ export function createDashboardsRouter(): Router {
   router.get("/dashboards/:dashboardId", async (req: Request, res: Response) => {
     res.setHeader("Cache-Control", "private, no-store");
     const dashboardId = String(req.params.dashboardId);
-    const isAdmin = isAdminPermissions(req.auth?.permissions);
+    const isDataAdmin = isDataAdminPermissions(req.auth?.permissions);
     const { dashboard, reports } = await withConnection(async (conn) => {
-      const dash = await getDashboardWithCards(conn, dashboardId, req.auth!.userId);
+      const roleIds = isDataAdmin ? [] : await getUserEffectiveRoleIds(conn, req.auth!.userId);
+      const dash = await getDashboardWithCards(conn, dashboardId, req.auth!.userId, { roleIds, isAdmin: isDataAdmin });
       const all = await reportRepo.listReportsWithDetails(conn, { publishedOnly: true });
-      const roleIds = isAdmin ? [] : await getUserEffectiveRoleIds(conn, req.auth!.userId);
       const visible = await reportRepo.filterVisibleReportsForUser(conn, all, {
         userId: req.auth!.userId,
         roleIds,
-        isAdmin,
+        isAdmin: isDataAdmin,
       });
       return { dashboard: dash, reports: visible };
     });
@@ -73,6 +77,7 @@ export function createDashboardsRouter(): Router {
 
   router.post("/dashboards/:dashboardId/cards", async (req: Request, res: Response) => {
     const dashboardId = String(req.params.dashboardId);
+    const isDataAdmin = isDataAdminPermissions(req.auth?.permissions);
     const {
       reportId = "",
       title = "",
@@ -91,21 +96,34 @@ export function createDashboardsRouter(): Router {
         : "KPI";
 
     await withConnection(async (conn) => {
+      const roleIds = isDataAdmin ? [] : await getUserEffectiveRoleIds(conn, req.auth!.userId);
+      const all = await reportRepo.listReportsWithDetails(conn, { publishedOnly: true });
+      const visible = await reportRepo.filterVisibleReportsForUser(conn, all, {
+        userId: req.auth!.userId,
+        roleIds,
+        isAdmin: isDataAdmin,
+      });
+      const matched = visible.find((r) => r.reportId === reportId);
+      if (!matched) {
+        throw notFoundError("Published report not found");
+      }
+
       if (safeViz !== "TABLE") {
         const settings = await reportRepo.getReportSettings(conn, reportId);
         if (!settings.allowedVisualizations.includes(safeViz)) {
           throw authzError("This visualization type is not enabled for this report.");
         }
       }
-      const rpts = await reportRepo.listReportsWithDetails(conn, { publishedOnly: true });
-      const matched = rpts.find((r) => r.reportId === reportId);
+
       await addCardToDashboard(conn, {
         dashboardId,
         userId: req.auth!.userId,
         reportId,
-        title: title.trim() || matched?.reportName || "Report Card",
+        title: title.trim() || matched.reportName || "Report Card",
         vizType: safeViz,
         colSpan: colSpan === "2" ? 2 : 1,
+        roleIds,
+        isAdmin: isDataAdmin,
       });
     });
 
@@ -120,25 +138,61 @@ export function createDashboardsRouter(): Router {
   });
 
   router.get("/dashboards/:dashboardId/cards/:cardId/render", async (req: Request, res: Response) => {
+    res.setHeader("Cache-Control", "private, no-store");
     const dashboardId = String(req.params.dashboardId);
     const cardId = String(req.params.cardId);
-    const isAdmin = isAdminPermissions(req.auth?.permissions);
+    const isDataAdmin = isDataAdminPermissions(req.auth?.permissions);
 
     try {
-      const { card, result } = await withConnection(async (conn) => {
-        const dash = await getDashboardWithCards(conn, dashboardId, req.auth!.userId);
+      const { card, prepared } = await withConnection(async (conn) => {
+        const roleIds = isDataAdmin ? [] : await getUserEffectiveRoleIds(conn, req.auth!.userId);
+        const dash = await getDashboardWithCards(conn, dashboardId, req.auth!.userId, { roleIds, isAdmin: isDataAdmin });
         const found = dash.cards.find((c) => c.cardId === cardId);
-        if (!found) throw new Error("Card not found");
-        const execRes = await executeUserReport(conn, {
+        if (!found) throw notFoundError("Card not found");
+        const prep = await prepareUserReportExecution(conn, {
           reportId: found.reportId,
           userId: req.auth!.userId,
-          roleIds: [],
-          isAdmin,
+          roleIds,
+          isAdmin: isDataAdmin,
           page: 1,
           pageSize: 25,
         });
-        return { card: found, result: execRes };
+        return { card: found, prepared: prep };
       });
+
+      if (card.vizType !== "TABLE" && !prepared.loaded.allowedVisualizations.includes(card.vizType)) {
+        res
+          .status(403)
+          .type("html")
+          .send(`<p class="text-xs text-[var(--err-600)]">This visualization type is not enabled for this report.</p>`);
+        return;
+      }
+
+      // Execute dashboard card SQL strictly on the sandboxed read-only report pool
+      let result: Awaited<ReturnType<typeof executePreparedUserReport>>;
+      try {
+        result = await withReportConnection((rConn) => executePreparedUserReport(rConn, prepared));
+      } catch (err) {
+        const e = err as Error & { __dzSqlHash?: string; __dzElapsedMs?: number };
+        await withConnection((conn) =>
+          recordUserReportExecutionOutcome(conn, prepared, {
+            ok: false,
+            elapsedMs: e.__dzElapsedMs ?? 0,
+            sqlHash: e.__dzSqlHash,
+            errorMessage: safeErrorMessage(err, true),
+          })
+        ).catch(() => {});
+        throw err;
+      }
+      await withConnection((conn) =>
+        recordUserReportExecutionOutcome(conn, prepared, {
+          ok: true,
+          rowCount: result.rows.length,
+          elapsedMs: result.elapsedMs,
+          hasMore: result.hasMore,
+          sqlHash: result.compiled.sqlHash,
+        })
+      ).catch(() => {});
 
       if (card.vizType === "TABLE") {
         const headers = result.columns
@@ -161,14 +215,6 @@ export function createDashboardsRouter(): Router {
         return;
       }
 
-      if (!result.allowedVisualizations.includes(card.vizType)) {
-        res
-          .status(403)
-          .type("html")
-          .send(`<p class="text-xs text-[var(--err-600)]">This visualization type is not enabled for this report.</p>`);
-        return;
-      }
-
       res.type("html").send(
         renderSvgChartHtml({
           mode: card.vizType,
@@ -179,8 +225,9 @@ export function createDashboardsRouter(): Router {
         })
       );
     } catch (err) {
+      const status = err instanceof AppError ? err.statusCode : 500;
       res
-        .status(200)
+        .status(status)
         .type("html")
         .send(`<p class="text-xs text-[var(--err-600)]">${esc(safeErrorMessage(err))}</p>`);
     }

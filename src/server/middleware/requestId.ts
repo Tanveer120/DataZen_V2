@@ -7,9 +7,11 @@ declare module "express-serve-static-core" {
   }
 }
 
+const SAFE_REQUEST_ID_RE = /^[A-Za-z0-9-]{8,64}$/;
+
 export function requestId(req: Request, res: Response, next: NextFunction): void {
   const incoming = req.headers["x-request-id"];
-  const id = typeof incoming === "string" && incoming.length > 0 && incoming.length <= 64
+  const id = typeof incoming === "string" && SAFE_REQUEST_ID_RE.test(incoming)
     ? incoming
     : crypto.randomUUID();
   req.id = id;

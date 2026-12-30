@@ -7,8 +7,26 @@ const RELEASE_DIR = path.join(ROOT, "release");
 const STAGE_DIR = path.join(RELEASE_DIR, "datazen-v2");
 const ZIP_PATH = path.join(RELEASE_DIR, "datazen-v2.zip");
 
+const EXCLUDED_NAMES = new Set(["dev-users.json", ".env", "cred.txt"]);
+
+function isExcludedPath(filePath) {
+  const base = path.basename(filePath).toLowerCase();
+  if (
+    EXCLUDED_NAMES.has(base) ||
+    base.startsWith(".env.") ||
+    base.endsWith(".key") ||
+    base.endsWith(".pem") ||
+    base.endsWith(".pfx") ||
+    base.endsWith(".p12") ||
+    base.endsWith(".jks")
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function copyRecursive(src, dest) {
-  if (!fs.existsSync(src)) return;
+  if (!fs.existsSync(src) || isExcludedPath(src)) return;
   const stat = fs.statSync(src);
   if (stat.isDirectory()) {
     fs.mkdirSync(dest, { recursive: true });
@@ -32,12 +50,10 @@ for (const rel of [
   "dist",
   "public/css/app.css",
   "public/js",
+  "public/fonts",
   "database/migrations",
   "database/seeds",
-  "database/migrate.ts",
   "deploy",
-  "scripts/retention.ts",
-  "scripts/bootstrap-ad-group.ts",
   "package.json",
   "package-lock.json",
 ]) {

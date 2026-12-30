@@ -108,6 +108,14 @@ export function AuditTablePartial(props: { events: AuditEventRow[] }) {
 
 export function AuditDetailDrawer(props: { event: AuditEventRow }) {
   const ev = props.event;
+  let parsedDetail: unknown = null;
+  if (ev.detailJson) {
+    try {
+      parsedDetail = JSON.parse(ev.detailJson);
+    } catch {
+      parsedDetail = ev.detailJson;
+    }
+  }
   const payload = JSON.stringify(
     {
       eventId: ev.eventId,
@@ -121,7 +129,7 @@ export function AuditDetailDrawer(props: { event: AuditEventRow }) {
       targetLabel: ev.targetLabel,
       requestId: ev.requestId,
       ipAddress: ev.ipAddress,
-      detail: ev.detailJson ? JSON.parse(ev.detailJson) : null,
+      detail: parsedDetail,
     },
     null,
     2
@@ -400,11 +408,11 @@ export function AdminSettingsView(props: {
                 <td class="py-2 pr-3" colspan={2}>
                   <form method="post" action="/admin/settings" class="flex items-center justify-end gap-2">
                     <input type="hidden" name="_csrf" value={props.csrfToken ?? ""} />
-                    <input type="hidden" name="key" value={esc(s.key)} />
+                    <input type="hidden" name="key" value={s.key} />
                     <input
                       type="text"
                       name="value"
-                      value={esc(s.value)}
+                      value={s.value}
                       disabled={s.isEnvOnly}
                       class="px-2 py-1 rounded-lg border border-[var(--border-strong)] font-mono w-48"
                     />
@@ -488,7 +496,7 @@ export function AdminSystemView(props: {
               AD Configured: <Badge tone={s.ad.urlConfigured ? "ok" : "warn"}>{s.ad.urlConfigured ? "YES" : "NO"}</Badge>
             </div>
             <div class="font-mono">Base DN: {esc(s.ad.baseDn || "—")}</div>
-            <div>TLS Reject Unauthorized: {s.ad.tlsRejectUnauthorized ? "true" : "false"}</div>
+            <div>TLS Reject Unauthorized: {s.ad.tlsRejectUnauthorized ? "true" : "false"} · Plaintext LDAP Allowed: {s.ad.ldapAllowPlaintext ? "true" : "false"}</div>
             <div>Process RSS: {String(s.memoryRssMb)} MB · Uptime: {String(s.uptimeSec)}s</div>
           </div>
         </SurfacePanel>

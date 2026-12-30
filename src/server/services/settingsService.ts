@@ -2,8 +2,31 @@ import type oracledb from "oracledb";
 import { validationError } from "../domain/errors/AppError.js";
 import { formatDateTime } from "../domain/dates/dateFormat.js";
 import { uuidToRaw } from "../db/raw.js";
+import { clearAllSessionCache } from "../auth/permissions.js";
+import { getEnv } from "../config/env.js";
 
 let maintenanceModeCached = false;
+let maxRowsExportCache: { value: number; expiresAt: number } | null = null;
+
+export async function getEffectiveMaxRowsExport(conn: oracledb.Connection): Promise<number> {
+  const now = Date.now();
+  if (maxRowsExportCache && now < maxRowsExportCache.expiresAt) {
+    return maxRowsExportCache.value;
+  }
+  const fallback = getEnv().MAX_ROWS_EXPORT;
+  try {
+    const res = await conn.execute<{ SETTING_VALUE: string | null }>(
+      `SELECT SETTING_VALUE FROM DZ_APPLICATION_SETTINGS WHERE SETTING_KEY = 'MAX_ROWS_EXPORT'`
+    );
+    const raw = res.rows?.[0]?.SETTING_VALUE?.trim();
+    const parsed = raw ? Number.parseInt(raw, 10) : fallback;
+    const value = Number.isFinite(parsed) && parsed >= 1 && parsed <= 1_000_000 ? parsed : fallback;
+    maxRowsExportCache = { value, expiresAt: now + 30_000 };
+    return value;
+  } catch {
+    return fallback;
+  }
+}
 
 export function isMaintenanceMode(): boolean {
   return maintenanceModeCached;
@@ -71,8 +94,8 @@ const SETTING_SPECS: SettingSpec[] = [
     key: "MAX_CONCURRENT_EXPORTS",
     defaultValue: () => process.env.MAX_CONCURRENT_EXPORTS ?? "3",
     datatype: "NUMBER",
-    description: "Maximum concurrent XLSX export streams.",
-    isEnvOnly: false,
+    description: "Maximum concurrent XLSX export streams (configured via .env).",
+    isEnvOnly: true,
   },
   {
     key: "AUDIT_RETENTION_DAYS",
@@ -147,11 +170,21 @@ export async function listSettings(conn: oracledb.Connection): Promise<AppSettin
   });
 }
 
+const NUMERIC_BOUNDS: Record<string, { min: number; max: number }> = {
+  MAX_ROWS_EXPORT: { min: 1, max: 1_000_000 },
+  MAX_CONCURRENT_EXPORTS: { min: 1, max: 100 },
+  AUDIT_RETENTION_DAYS: { min: 90, max: 3650 },
+  AUDIT_ARTIFACT_RETENTION_DAYS: { min: 0, max: 3650 },
+  EXECUTION_RETENTION_DAYS: { min: 7, max: 3650 },
+  LOGIN_ATTEMPT_RETENTION_DAYS: { min: 30, max: 3650 },
+};
+
 export async function updateSetting(
   conn: oracledb.Connection,
   key: string,
   value: string,
-  actorUsername: string
+  actorUsername: string,
+  opts: { commit?: boolean } = {}
 ): Promise<void> {
   const spec = SETTING_SPECS.find((s) => s.key === key);
   if (!spec) {
@@ -162,8 +195,21 @@ export async function updateSetting(
   }
 
   const trimmed = value.trim();
-  if (spec.datatype === "NUMBER" && (!trimmed || Number.isNaN(Number(trimmed)))) {
-    throw validationError(`Setting "${key}" must be a valid number.`);
+  if (spec.datatype === "STRING" && trimmed.length > 500) {
+    throw validationError(`Setting "${key}" cannot exceed 500 characters.`);
+  }
+  if (spec.datatype === "NUMBER") {
+    if (!/^\d+$/.test(trimmed)) {
+      throw validationError(`Setting "${key}" must be a valid number (whole integer).`);
+    }
+    const parsed = Number.parseInt(trimmed, 10);
+    if (!Number.isSafeInteger(parsed)) {
+      throw validationError(`Setting "${key}" must be a valid number (whole integer).`);
+    }
+    const bounds = NUMERIC_BOUNDS[key];
+    if (bounds && (parsed < bounds.min || parsed > bounds.max)) {
+      throw validationError(`Setting "${key}" must be between ${bounds.min} and ${bounds.max}.`);
+    }
   }
   if (spec.datatype === "BOOLEAN" && trimmed !== "true" && trimmed !== "false") {
     throw validationError(`Setting "${key}" must be "true" or "false".`);
@@ -192,15 +238,21 @@ export async function updateSetting(
     [key, trimmed, spec.datatype, spec.description, actorUsername]
   );
 
-  if (key === "MAINTENANCE_MODE") {
-    maintenanceModeCached = trimmed === "true";
+  if (key === "MAX_ROWS_EXPORT") {
+    maxRowsExportCache = null;
   }
-  await conn.commit();
+  if (opts.commit !== false) {
+    if (key === "MAINTENANCE_MODE") {
+      maintenanceModeCached = trimmed === "true";
+    }
+    await conn.commit();
+  }
 }
 
 /**
  * Enable or disable maintenance mode. When enabled, immediately revokes all active
- * non-admin sessions (keeping the acting admin's session active) and updates the cache.
+ * non-admin sessions (preserving the acting admin and other administrators) atomically
+ * and clears the in-memory session cache.
  */
 export async function setMaintenanceMode(
   conn: oracledb.Connection,
@@ -208,19 +260,45 @@ export async function setMaintenanceMode(
   actorUserId: string,
   actorUsername: string
 ): Promise<{ revokedCount: number }> {
-  await updateSetting(conn, "MAINTENANCE_MODE", enabled ? "true" : "false", actorUsername);
+  await updateSetting(conn, "MAINTENANCE_MODE", enabled ? "true" : "false", actorUsername, { commit: false });
   let revokedCount = 0;
   if (enabled) {
     const res = await conn.execute(
-      `UPDATE DZ_USER_SESSIONS
-       SET REVOKED_AT = SYSTIMESTAMP,
-           REVOKED_REASON = 'MAINTENANCE_MODE'
-       WHERE REVOKED_AT IS NULL
-         AND USER_ID != :1`,
+      `UPDATE DZ_USER_SESSIONS s
+       SET s.REVOKED_AT = SYSTIMESTAMP,
+           s.REVOKED_REASON = 'MAINTENANCE_MODE'
+       WHERE s.REVOKED_AT IS NULL
+         AND s.USER_ID != :1
+         AND (
+           (NVL(s.PERMISSIONS_JSON, '[]') NOT LIKE '%"admin.surface"%'
+            AND NVL(s.PERMISSIONS_JSON, '[]') NOT LIKE '%"role.manage"%')
+           OR EXISTS (
+             SELECT 1
+             FROM DZ_USER_ROLE_OVERRIDES d
+             JOIN DZ_ROLES dr ON dr.ROLE_ID = d.ROLE_ID AND dr.IS_ACTIVE = 'Y'
+             JOIN DZ_ROLE_PERMISSIONS drp ON drp.ROLE_ID = dr.ROLE_ID
+             JOIN DZ_PERMISSIONS dp ON dp.PERMISSION_ID = drp.PERMISSION_ID
+             WHERE d.USER_ID = s.USER_ID
+               AND d.EFFECT = 'DENY'
+               AND dp.PERMISSION_CODE IN ('admin.surface', 'role.manage')
+           )
+         )
+         AND NOT EXISTS (
+           SELECT 1
+           FROM DZ_USER_ROLE_OVERRIDES o
+           JOIN DZ_ROLES r ON r.ROLE_ID = o.ROLE_ID AND r.IS_ACTIVE = 'Y'
+           JOIN DZ_ROLE_PERMISSIONS rp ON rp.ROLE_ID = r.ROLE_ID
+           JOIN DZ_PERMISSIONS p ON p.PERMISSION_ID = rp.PERMISSION_ID
+           WHERE o.USER_ID = s.USER_ID
+             AND o.EFFECT = 'GRANT'
+             AND p.PERMISSION_CODE IN ('admin.surface', 'role.manage')
+         )`,
       [uuidToRaw(actorUserId)]
     );
     revokedCount = res.rowsAffected ?? 0;
   }
   await conn.commit();
+  maintenanceModeCached = enabled;
+  clearAllSessionCache();
   return { revokedCount };
 }

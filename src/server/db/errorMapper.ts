@@ -1,6 +1,14 @@
 import { AppError } from "../domain/errors/AppError.js";
 
-export function mapOracleError(err: unknown, isProduction = false): AppError {
+export function shouldMaskErrors(): boolean {
+  const env = process.env.NODE_ENV;
+  if (env === "development" || env === "test") {
+    return process.env.MASK_ERROR_DETAILS === "true";
+  }
+  return process.env.EXPOSE_ERROR_DETAILS !== "true";
+}
+
+export function mapOracleError(err: unknown, isProduction = shouldMaskErrors()): AppError {
   const e = err as { errorNum?: number; message?: string; code?: string };
   const ora = e?.errorNum;
 
@@ -31,7 +39,29 @@ export function mapOracleError(err: unknown, isProduction = false): AppError {
       500
     );
   }
-  if (ora === 12154 || ora === 12541 || ora === 12514 || e?.code === "NJS-510") {
+  if (ora === 1) {
+    return new AppError("VALIDATION", "DUPLICATE_RECORD", "A record with this unique identifier already exists.", 409);
+  }
+  if (ora === 20001 || ora === 20002 || ora === 20003) {
+    return new AppError(
+      "VALIDATION",
+      "IMMUTABLE_RECORD",
+      "Published or archived report versions cannot be modified or deleted.",
+      409
+    );
+  }
+  if (
+    ora === 12154 ||
+    ora === 12541 ||
+    ora === 12514 ||
+    ora === 12505 ||
+    ora === 12528 ||
+    ora === 12537 ||
+    ora === 28000 ||
+    e?.code === "NJS-510" ||
+    e?.code === "NJS-500" ||
+    e?.code === "NJS-040"
+  ) {
     return new AppError(
       "ORACLE_CONNECTION",
       "ORACLE_UNAVAILABLE",
@@ -48,9 +78,13 @@ export function mapOracleError(err: unknown, isProduction = false): AppError {
   );
 }
 
-export function safeErrorMessage(err: unknown, isProduction = process.env.NODE_ENV === "production"): string {
+export function safeErrorMessage(err: unknown, isProduction = shouldMaskErrors()): string {
   if (err instanceof AppError) return err.message;
-  if (typeof err === "object" && err !== null && "errorNum" in err) {
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    ("errorNum" in err || (typeof (err as { code?: unknown }).code === "string" && (err as { code: string }).code.startsWith("NJS-")))
+  ) {
     return mapOracleError(err, isProduction).message;
   }
   if (!isProduction && err instanceof Error) return err.message;

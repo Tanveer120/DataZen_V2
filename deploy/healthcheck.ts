@@ -1,4 +1,6 @@
 import "dotenv/config";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 export async function checkHealth(
   url = process.env.HEALTHCHECK_URL ?? `http://127.0.0.1:${process.env.PORT ?? "3000"}/api/ready`,
@@ -22,7 +24,8 @@ export async function checkHealth(
   return { ok: ready, status: res.status, body };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1]!)).href;
+if (isMain) {
   checkHealth()
     .then((result) => {
       if (!result.ok) {

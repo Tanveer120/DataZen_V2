@@ -6,6 +6,8 @@ import type { CompatibilityIssue, CompatibilityStatus } from "../domain/versioni
 import type { FilterGroup } from "../domain/filters/filterTree.js";
 import type { SortSpec } from "../domain/compiler/compiler.js";
 import { parseDiagnostics } from "./compatibilityService.js";
+import * as reportRepo from "../repositories/reportRepo.js";
+import { authorizeReportAccess, getUserEffectiveRoleIds } from "./reportLifecycleService.js";
 
 export interface SavedTemplateSummary {
   templateId: string;
@@ -29,6 +31,7 @@ export interface SaveTemplateInput {
   filterTree: FilterGroup | null;
   sorts: SortSpec[];
   parameters: Record<string, unknown>;
+  actor?: { roleIds?: string[]; isAdmin?: boolean };
 }
 
 export async function saveTemplate(
@@ -39,9 +42,32 @@ export async function saveTemplate(
   if (!name) {
     throw validationError("Template name is required");
   }
+  if (name.length > 120) {
+    throw validationError("Template name cannot exceed 120 characters");
+  }
+  if (input.description && input.description.trim().length > 500) {
+    throw validationError("Template description cannot exceed 500 characters");
+  }
+
+  const isAdmin = Boolean(input.actor?.isAdmin);
+  const roleIds = input.actor?.roleIds ?? (isAdmin ? [] : await getUserEffectiveRoleIds(conn, input.userId));
+  await authorizeReportAccess(
+    conn,
+    {
+      reportId: input.reportId,
+      userId: input.userId,
+      roleIds,
+      isAdmin,
+      requiredGrant: "canRun",
+    },
+    []
+  );
 
   const rptRes = await conn.execute<{ CURRENT_VERSION_ID: Buffer | null }>(
-    `SELECT CURRENT_VERSION_ID FROM DZ_REPORTS WHERE REPORT_ID = :1 AND IS_ARCHIVED = 'N'`,
+    `SELECT r.CURRENT_VERSION_ID
+     FROM DZ_REPORTS r
+     JOIN DZ_REPORT_VERSIONS rv ON rv.VERSION_ID = r.CURRENT_VERSION_ID
+     WHERE r.REPORT_ID = :1 AND r.IS_ARCHIVED = 'N' AND rv.STATUS = 'PUBLISHED'`,
     [uuidToRaw(input.reportId)]
   );
   const currentVersion = rptRes.rows?.[0]?.CURRENT_VERSION_ID;
@@ -79,13 +105,16 @@ export async function saveTemplate(
 
 export async function listUserTemplates(
   conn: oracledb.Connection,
-  userId: string
+  userId: string,
+  actor?: { roleIds?: string[]; isAdmin?: boolean }
 ): Promise<SavedTemplateSummary[]> {
   const res = await conn.execute<{
     TEMPLATE_ID: Buffer;
     REPORT_ID: Buffer;
     REPORT_NAME: string;
     REPORT_CODE: string;
+    IS_RESTRICTED?: string;
+    OWNER_USER_ID?: Buffer;
     VERSION_ID: Buffer;
     TEMPLATE_NAME: string;
     DESCRIPTION: string | null;
@@ -94,20 +123,24 @@ export async function listUserTemplates(
     UPDATED_AT: Date;
   }>(
     `SELECT t.TEMPLATE_ID, t.REPORT_ID, r.REPORT_NAME, r.REPORT_CODE,
+            r.IS_RESTRICTED, r.OWNER_USER_ID,
             t.VERSION_ID, t.TEMPLATE_NAME, t.DESCRIPTION,
             t.COMPATIBILITY_STATUS, t.DIAGNOSTICS_JSON, t.UPDATED_AT
      FROM DZ_REPORT_TEMPLATES t
      JOIN DZ_REPORTS r ON r.REPORT_ID = t.REPORT_ID
      WHERE t.USER_ID = :1
+       AND r.IS_ARCHIVED = 'N'
      ORDER BY t.UPDATED_AT DESC`,
     [uuidToRaw(userId)]
   );
 
-  return (res.rows ?? []).map((row) => ({
+  const items = (res.rows ?? []).map((row) => ({
     templateId: rawToUuid(row.TEMPLATE_ID),
     reportId: rawToUuid(row.REPORT_ID),
     reportName: row.REPORT_NAME,
     reportCode: row.REPORT_CODE,
+    isRestricted: row.IS_RESTRICTED !== "N",
+    ownerUserId: row.OWNER_USER_ID ? rawToUuid(row.OWNER_USER_ID) : undefined,
     versionId: rawToUuid(row.VERSION_ID),
     templateName: row.TEMPLATE_NAME,
     description: row.DESCRIPTION,
@@ -115,6 +148,18 @@ export async function listUserTemplates(
     diagnostics: parseDiagnostics(row.DIAGNOSTICS_JSON),
     updatedAt: formatDateTime(row.UPDATED_AT),
   }));
+
+  const isAdmin = Boolean(actor?.isAdmin);
+  if (isAdmin || items.length === 0) {
+    return items.map(({ isRestricted: _r, ownerUserId: _o, ...rest }) => rest);
+  }
+  const roleIds = actor?.roleIds ?? (await getUserEffectiveRoleIds(conn, userId));
+  const visible = await reportRepo.filterVisibleReportsForUser(conn, items, {
+    userId,
+    roleIds,
+    isAdmin: false,
+  });
+  return visible.map(({ isRestricted: _r, ownerUserId: _o, ...rest }) => rest);
 }
 
 export async function deleteTemplate(
@@ -135,8 +180,23 @@ export async function deleteTemplate(
 export async function toggleFavorite(
   conn: oracledb.Connection,
   reportId: string,
-  userId: string
+  userId: string,
+  actor?: { roleIds?: string[]; isAdmin?: boolean }
 ): Promise<boolean> {
+  const isAdmin = Boolean(actor?.isAdmin);
+  const roleIds = actor?.roleIds ?? (isAdmin ? [] : await getUserEffectiveRoleIds(conn, userId));
+  await authorizeReportAccess(
+    conn,
+    {
+      reportId,
+      userId,
+      roleIds,
+      isAdmin,
+      requiredGrant: "canRun",
+    },
+    []
+  );
+
   const rRaw = uuidToRaw(reportId);
   const uRaw = uuidToRaw(userId);
   const existing = await conn.execute<{ FAVORITE_ID: Buffer }>(
@@ -151,11 +211,15 @@ export async function toggleFavorite(
   }
 
   const { raw } = newUuidRaw();
-  await conn.execute(
-    `INSERT INTO DZ_REPORT_FAVORITES (FAVORITE_ID, REPORT_ID, USER_ID) VALUES (:1, :2, :3)`,
-    [raw, rRaw, uRaw]
-  );
-  await conn.commit();
+  try {
+    await conn.execute(
+      `INSERT INTO DZ_REPORT_FAVORITES (FAVORITE_ID, REPORT_ID, USER_ID) VALUES (:1, :2, :3)`,
+      [raw, rRaw, uRaw]
+    );
+    await conn.commit();
+  } catch (err) {
+    if ((err as { errorNum?: number })?.errorNum !== 1) throw err;
+  }
   return true;
 }
 

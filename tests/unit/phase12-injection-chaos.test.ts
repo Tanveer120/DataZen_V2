@@ -167,23 +167,36 @@ describe("Phase 12: SQLi (60), LDAPi (12) & Chaos Verification", () => {
       ).toThrow();
 
       expect(() =>
-        buildVisualQuery({
-          baseTable: { sourceId: "s1", oracleOwner: "SALES", oracleName: "V_CUSTOMERS", alias: "T0" },
-          joins: [],
-          columns: [
-            {
-              tableAlias: "T0",
-              columnName: payload,
-              columnKey: "COL1",
-              displayLabel: "Col",
-              dataxDataType: "TEXT",
-            },
-          ],
-          filterFields: [],
-          baseFilters: [],
-          parameters: [],
-          defaultSorts: [],
-        })
+        buildVisualQuery(
+          {
+            baseTable: { sourceId: "s1", oracleOwner: "SALES", oracleName: "V_CUSTOMERS", alias: "T0" },
+            joins: [],
+            columns: [
+              {
+                tableAlias: "T0",
+                columnName: payload,
+                columnKey: "COL1",
+                displayLabel: "Col",
+                dataxDataType: "TEXT",
+              },
+            ],
+            filterFields: [],
+            baseFilters: [],
+            parameters: [],
+            defaultSorts: [],
+          },
+          new Map([
+            [
+              "s1",
+              {
+                sourceId: "s1",
+                oracleOwner: "SALES",
+                oracleName: "V_CUSTOMERS",
+                columns: new Map([["CUST_ID", "NUMBER"], ["CUST_NAME", "TEXT"]]),
+              },
+            ],
+          ])
+        )
       ).toThrow();
     }
   });
@@ -217,13 +230,14 @@ describe("Phase 12: SQLi (60), LDAPi (12) & Chaos Verification", () => {
     process.env.DOWNLOAD_TOKEN_SECRET = process.env.DOWNLOAD_TOKEN_SECRET ?? "b".repeat(64);
     const token = signAccessToken({
       sub: "user-1",
-      username: "jdoe",
-      displayName: "Jane Doe",
-      permissions: ["report.run"],
-      sessionId: "sess-1",
+      sid: "sess-1",
+      ep: 1,
+      sam: "jdoe",
+      name: "Jane Doe",
+      perm: ["report.run"],
     });
     const verified = verifyAccessToken(token);
-    expect(verified.username).toBe("jdoe");
+    expect(verified?.sam).toBe("jdoe");
 
     // 3. Query timeout -> 504 EXECUTION_TIMEOUT via assertSessionAlive & runWithExecutionSession
     const breakFn = vi.fn(async () => {});

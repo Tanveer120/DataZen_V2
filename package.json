@@ -16,7 +16,11 @@
     "test:watch": "vitest",
     "migrate": "tsx database/migrate.ts",
     "migrate:status": "tsx database/migrate.ts --status",
-    "start": "node --max-http-header-size=2097152 dist/src/server.js"
+    "start": "node --max-http-header-size=131072 dist/src/server.js"
+  },
+  "overrides": {
+    "unzipper": "^0.12.5",
+    "uuid": "^11.1.1"
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.2",

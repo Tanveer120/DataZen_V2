@@ -2,11 +2,12 @@ import crypto from "node:crypto";
 import type oracledb from "oracledb";
 import type { DirectoryPort } from "../auth/ad/authenticate.js";
 import { signAccessToken } from "../auth/jwt.js";
-import { resolveEffectivePermissions, invalidateCachedSession } from "../auth/permissions.js";
+import { createSessionCsrfToken } from "../auth/cookies.js";
+import { resolveEffectivePermissions, invalidateCachedSession, invalidateCachedUserSessions } from "../auth/permissions.js";
 import { getEnv } from "../config/env.js";
+import { newUuidRaw } from "../db/raw.js";
 import { AppError, authError, authzError } from "../domain/errors/AppError.js";
 import * as identityRepo from "../repositories/identityRepo.js";
-import { syncDevUserRoleOverrides } from "../auth/dev/localJsonDirectory.js";
 import { isMaintenanceMode } from "./settingsService.js";
 
 function sha256Hex(token: string): string {
@@ -37,8 +38,8 @@ export async function loginWithDirectory(
   const env = getEnv();
   const sam = username.trim();
 
-  // Pre-bind lockout DoS gate: after 5 failures in 15 min, refuse WITHOUT hitting AD
-  const recentFails = await identityRepo.countRecentFailedAttempts(conn, sam, 15);
+  // Pre-bind throttle keyed per (username, ipAddress) & excluding THROTTLED_PRE_BIND so attackers cannot infinitely extend victim lockouts
+  const recentFails = await identityRepo.countRecentFailedAttempts(conn, sam, 15, meta.ipAddress);
   if (recentFails >= 5) {
     await identityRepo.recordLoginAttempt(conn, {
       samAccountName: sam,
@@ -51,7 +52,7 @@ export async function loginWithDirectory(
     throw new AppError(
       "AUTHENTICATION",
       "AUTH_THROTTLED",
-      "Too many failed attempts. Wait 15 minutes. If your domain account may be locked, contact IT.",
+      "Too many failed attempts. Wait 15 minutes before retrying.",
       429
     );
   }
@@ -82,15 +83,11 @@ export async function loginWithDirectory(
     throw authzError("Your DataZen access has been disabled by an administrator.", "AUTH_APP_DISABLED");
   }
 
-  if (env.NODE_ENV !== "production" && !env.LDAP_ENABLED && adRes.user.dn.startsWith("DEV_LOCAL,")) {
-    await syncDevUserRoleOverrides(conn, dbUser.userIdRaw, adRes.user.groupSids);
-  }
-
   const mappedRoles = await identityRepo.findMappingsBySids(conn, adRes.user.groupSids);
   const overrides = await identityRepo.findUserOverrides(conn, dbUser.userIdRaw);
   const { roleCodes, permissions } = resolveEffectivePermissions(mappedRoles, overrides);
 
-  if (isMaintenanceMode() && !permissions.includes("admin.surface")) {
+  if (isMaintenanceMode() && !permissions.includes("admin.surface") && !permissions.includes("role.manage")) {
     await identityRepo.recordLoginAttempt(conn, {
       samAccountName: adRes.user.samAccountName,
       ipAddress: meta.ipAddress,
@@ -121,16 +118,18 @@ export async function loginWithDirectory(
   }
 
   const refreshToken = randomToken();
-  const csrfToken = randomToken();
   const { sessionId } = await identityRepo.insertSession(conn, {
     userIdRaw: dbUser.userIdRaw,
     refreshHash: sha256Hex(refreshToken),
     groupSids: adRes.user.groupSids,
     permissions,
+    permissionEpoch: dbUser.permissionEpoch,
     ipAddress: meta.ipAddress,
     userAgent: meta.userAgent,
     refreshTtlSec: env.SESSION_REFRESH_TTL_SEC,
+    absoluteExpiresAt: new Date(Date.now() + env.SESSION_ABSOLUTE_TTL_SEC * 1000),
   });
+  const csrfToken = createSessionCsrfToken(sessionId);
 
   await identityRepo.recordLoginAttempt(conn, {
     samAccountName: adRes.user.samAccountName,
@@ -145,7 +144,7 @@ export async function loginWithDirectory(
   const accessToken = signAccessToken({
     sub: dbUser.userId,
     sid: sessionId,
-    ep: 1,
+    ep: dbUser.permissionEpoch,
     sam: dbUser.samAccountName,
     name: dbUser.displayName,
     perm: permissions,
@@ -168,7 +167,7 @@ export async function refreshUserSession(
   meta: { ipAddress: string; userAgent?: string }
 ): Promise<LoginResult> {
   const env = getEnv();
-  const session = await identityRepo.findSessionByRefreshHash(conn, sha256Hex(refreshToken));
+  const session = await identityRepo.findSessionByRefreshHash(conn, sha256Hex(refreshToken), true);
   if (!session) {
     throw authError("Invalid refresh token", "AUTH_TOKEN_INVALID");
   }
@@ -177,7 +176,7 @@ export async function refreshUserSession(
   if (session.rotatedFrom || session.revokedAt) {
     await identityRepo.revokeAllUserSessions(conn, session.userIdRaw, "SESSION_REUSE_DETECTED");
     await conn.commit();
-    invalidateCachedSession(session.sessionId);
+    invalidateCachedUserSessions(session.userId);
     throw authError("Session reuse detected; all sessions revoked", "AUTH_SESSION_REVOKED");
   }
 
@@ -185,27 +184,54 @@ export async function refreshUserSession(
   if (now >= session.expiresAt.getTime() || now >= session.absoluteExpiresAt.getTime()) {
     throw authError("Session expired", "AUTH_TOKEN_EXPIRED");
   }
-  if (!session.appEnabled) {
+  if (!session.appEnabled || session.directoryDisabled) {
     throw authzError("Account disabled", "AUTH_APP_DISABLED");
   }
-  if (isMaintenanceMode() && !session.permissions.includes("admin.surface")) {
+
+  // Re-resolve permissions from current AD mappings and overrides on every refresh
+  const mappedRoles = await identityRepo.findMappingsBySids(conn, session.groupSids);
+  const overrides = await identityRepo.findUserOverrides(conn, session.userIdRaw);
+  const { roleCodes, permissions } = resolveEffectivePermissions(mappedRoles, overrides);
+
+  if (env.LDAP_ENABLED && env.LDAP_REQUIRE_ENTITLEMENT && roleCodes.length === 0) {
+    await identityRepo.revokeAllUserSessions(conn, session.userIdRaw, "NOT_ENTITLED");
+    await conn.commit();
+    invalidateCachedUserSessions(session.userId);
+    throw authzError("Your DataZen role entitlement has been removed.", "AUTH_NOT_ENTITLED");
+  }
+
+  const effectivePerms = permissions;
+
+  if (isMaintenanceMode() && !effectivePerms.includes("admin.surface") && !effectivePerms.includes("role.manage")) {
     throw authzError("DataZen is currently in maintenance mode.", "MAINTENANCE_MODE");
   }
 
+  const { uuid: newSessionId, raw: newSessionIdRaw } = newUuidRaw();
+  // Atomic rotation guard before issuing new session
+  const rotated = await identityRepo.markSessionRotated(conn, session.sessionIdRaw, newSessionIdRaw);
+  if (!rotated) {
+    await identityRepo.revokeAllUserSessions(conn, session.userIdRaw, "SESSION_REUSE_DETECTED");
+    await conn.commit();
+    invalidateCachedUserSessions(session.userId);
+    throw authError("Session reuse detected; all sessions revoked", "AUTH_SESSION_REVOKED");
+  }
+
   const newRefreshToken = randomToken();
-  const csrfToken = randomToken();
-  const { sessionId: newSessionId, sessionIdRaw: newSessionIdRaw } = await identityRepo.insertSession(conn, {
+  const csrfToken = createSessionCsrfToken(newSessionId);
+  await identityRepo.insertSession(conn, {
+    sessionId: newSessionId,
+    sessionIdRaw: newSessionIdRaw,
     userIdRaw: session.userIdRaw,
     refreshHash: sha256Hex(newRefreshToken),
-    groupSids: [],
-    permissions: session.permissions,
+    groupSids: session.groupSids,
+    permissions: effectivePerms,
+    permissionEpoch: session.permissionEpoch,
     ipAddress: meta.ipAddress,
     userAgent: meta.userAgent,
     refreshTtlSec: env.SESSION_REFRESH_TTL_SEC,
     absoluteExpiresAt: session.absoluteExpiresAt,
   });
 
-  await identityRepo.markSessionRotated(conn, session.sessionIdRaw, newSessionIdRaw);
   await conn.commit();
   invalidateCachedSession(session.sessionId);
 
@@ -215,7 +241,7 @@ export async function refreshUserSession(
     ep: session.permissionEpoch,
     sam: session.samAccountName,
     name: session.displayName,
-    perm: session.permissions,
+    perm: effectivePerms,
   });
 
   return {
@@ -225,7 +251,7 @@ export async function refreshUserSession(
     userId: session.userId,
     username: session.samAccountName,
     displayName: session.displayName,
-    permissions: session.permissions,
+    permissions: effectivePerms,
   };
 }
 
@@ -233,4 +259,10 @@ export async function logoutSession(conn: oracledb.Connection, sessionId: string
   await identityRepo.revokeSessionById(conn, sessionId, "LOGOUT");
   await conn.commit();
   invalidateCachedSession(sessionId);
+}
+
+export async function logoutSessionByRefreshToken(conn: oracledb.Connection, refreshToken: string): Promise<void> {
+  const sid = await identityRepo.revokeSessionByRefreshHash(conn, sha256Hex(refreshToken), "LOGOUT");
+  await conn.commit();
+  if (sid) invalidateCachedSession(sid);
 }

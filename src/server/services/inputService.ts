@@ -13,35 +13,52 @@ export interface PendingInputSet {
 }
 
 const MAX_VALUES = 50_000;
+const MAX_TOKENS_SCAN = 200_000;
+const MAX_SETS_PER_USER = 5;
+const MAX_GLOBAL_SETS = 50;
 const TTL_MS = 30 * 60_000;
 const pendingSets = new Map<string, PendingInputSet>();
 
-setInterval(() => {
-  const now = Date.now();
+function pruneExpiredSets(now = Date.now()): void {
   for (const [k, v] of pendingSets) {
     if (now >= v.expiresAt) pendingSets.delete(k);
   }
+}
+
+setInterval(() => {
+  pruneExpiredSets();
 }, 5 * 60_000).unref();
 
 export function parseLargeInputText(
   rawText: string,
   dataType: DataxDataType
 ): { values: Array<string | number>; duplicateCount: number; invalidCount: number } {
-  const tokens = rawText
-    .split(/[\r\n,;\t]+/)
-    .map((t) => t.trim())
-    .filter((t) => t.length > 0);
-
-  if (tokens.length === 0) {
-    throw validationError("Input set is empty.");
+  if (typeof rawText !== "string") {
+    throw validationError("Input text must be a string.");
   }
 
   const seen = new Set<string | number>();
   const values: Array<string | number> = [];
   let duplicateCount = 0;
   let invalidCount = 0;
+  let scannedTokens = 0;
 
-  for (const tok of tokens) {
+  const tokenRe = /[^\r\n,;\t]+/g;
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(rawText)) !== null) {
+    const tok = match[0].trim();
+    if (!tok) continue;
+
+    scannedTokens++;
+    if (scannedTokens > MAX_TOKENS_SCAN) {
+      throw new AppError(
+        "LIMIT",
+        "VALIDATION_LIST_TOO_LARGE",
+        `Large input exceeds the maximum of ${MAX_TOKENS_SCAN} tokens.`,
+        413
+      );
+    }
+
     if (dataType === "NUMBER") {
       const n = Number(tok);
       if (!Number.isFinite(n)) {
@@ -54,7 +71,23 @@ export function parseLargeInputText(
       }
       seen.add(n);
       values.push(n);
+    } else if (dataType === "DATE") {
+      const parsed = Date.parse(tok);
+      if (!Number.isFinite(parsed)) {
+        invalidCount++;
+        continue;
+      }
+      if (seen.has(tok)) {
+        duplicateCount++;
+        continue;
+      }
+      seen.add(tok);
+      values.push(tok);
     } else {
+      if (Buffer.byteLength(tok, "utf8") > 4000) {
+        invalidCount++;
+        continue;
+      }
       if (seen.has(tok)) {
         duplicateCount++;
         continue;
@@ -73,6 +106,10 @@ export function parseLargeInputText(
     }
   }
 
+  if (scannedTokens === 0) {
+    throw validationError("Input set is empty.");
+  }
+
   return { values, duplicateCount, invalidCount };
 }
 
@@ -81,6 +118,29 @@ export function storePendingInput(
   rawText: string,
   dataType: DataxDataType
 ): PendingInputSet {
+  pruneExpiredSets();
+
+  let userCount = 0;
+  for (const rec of pendingSets.values()) {
+    if (rec.userId === userId) userCount++;
+  }
+  if (userCount >= MAX_SETS_PER_USER) {
+    throw new AppError(
+      "LIMIT",
+      "INPUT_SET_LIMIT",
+      `You already have ${MAX_SETS_PER_USER} active input sets. Clear an existing set before uploading another.`,
+      429
+    );
+  }
+  if (pendingSets.size >= MAX_GLOBAL_SETS) {
+    throw new AppError(
+      "LIMIT",
+      "INPUT_SET_LIMIT",
+      "Server input-set cache is full. Please retry shortly.",
+      429
+    );
+  }
+
   const parsed = parseLargeInputText(rawText, dataType);
   const setRef = crypto.randomUUID();
   const record: PendingInputSet = {

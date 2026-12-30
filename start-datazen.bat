@@ -8,8 +8,11 @@ echo   DataZen v2 - Local Launcher
 echo ==========================================
 
 if not exist ".env" (
-  echo [1/4] Creating .env from .env.example...
+  echo [1/4] Creating .env from .env.example with freshly generated secrets...
   copy /Y ".env.example" ".env" >nul
+  node -e "const fs=require('fs'),c=require('crypto'); let s=fs.readFileSync('.env','utf8'); s=s.replace(/^SESSION_SECRET=.*$/m,'SESSION_SECRET='+c.randomBytes(32).toString('hex')).replace(/^DOWNLOAD_TOKEN_SECRET=.*$/m,'DOWNLOAD_TOKEN_SECRET='+c.randomBytes(32).toString('hex')); fs.writeFileSync('.env',s);"
+  if errorlevel 1 goto :error
+  echo [NOTE] Review .env to set ORACLE_PASSWORD before first start.
 )
 
 if not exist "node_modules" (
@@ -33,7 +36,8 @@ if not exist "dist\src\server.js" (
 echo [4/4] Running database migrations (if Oracle is reachable)...
 call npm run migrate
 if errorlevel 1 (
-  echo [WARN] Database migration skipped or failed - check Oracle connection in .env.
+  echo [ERROR] Database migration failed - check Oracle connection in .env before starting.
+  goto :error
 )
 
 echo.
@@ -42,7 +46,7 @@ echo Press Ctrl+C in this window to stop the server.
 echo.
 
 start "" cmd /c "timeout /t 2 /nobreak >nul && start http://localhost:3000/login"
-node --max-http-header-size=2097152 --env-file=.env dist\src\server.js
+node --max-http-header-size=131072 --env-file=.env dist\src\server.js
 if errorlevel 1 goto :error
 goto :end
 

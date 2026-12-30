@@ -62,7 +62,11 @@ export function parseAdBindError(err: unknown): AdBindFailure {
     return { subCode, ...SUB_CODE_MAP[subCode]! };
   }
 
-  if (/ECONNREFUSED|ETIMEDOUT|ENOTFOUND|LDAP_UNAVAILABLE|UnavailableError|OperationsError/i.test(msg)) {
+  if (
+    /ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|EPIPE|ENOTFOUND|EISDIR|TimeoutError|CERT_|UNABLE_TO_VERIFY_LEAF_SIGNATURE|DEPTH_ZERO_SELF_SIGNED_CERT|ERR_TLS|LDAP_UNAVAILABLE|LDAP_MISCONFIGURED|LDAP_INSECURE_URL|UnavailableError|OperationsError/i.test(
+      msg
+    )
+  ) {
     return {
       subCode: null,
       httpStatus: 503,

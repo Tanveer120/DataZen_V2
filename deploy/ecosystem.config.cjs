@@ -8,9 +8,13 @@ module.exports = {
       instances: 1,
       autorestart: true,
       watch: false,
-      max_memory_restart: "1500M",
-      node_args: "--max-old-space-size=1536 --max-http-header-size=2097152 --env-file=C:\\DataZen\\config\\.env",
+      max_memory_restart: "2200M",
+      node_args: "--max-old-space-size=1536 --max-http-header-size=131072 --env-file=C:\\DataZen\\config\\.env",
       env: {
+        NODE_ENV: "production",
+        UV_THREADPOOL_SIZE: "32",
+      },
+      env_production: {
         NODE_ENV: "production",
         UV_THREADPOOL_SIZE: "32",
       },

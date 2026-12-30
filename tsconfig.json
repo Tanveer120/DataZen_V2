@@ -16,6 +16,6 @@
     "resolveJsonModule": true,
     "sourceMap": true
   },
-  "include": ["src/**/*", "database/**/*", "scripts/**/*"],
+  "include": ["src/**/*", "database/**/*", "scripts/**/*", "deploy/**/*"],
   "exclude": ["node_modules", "dist", "public"]
 }

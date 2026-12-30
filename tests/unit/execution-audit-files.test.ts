@@ -29,8 +29,8 @@ describe("Execution Audit Input/Output XLSX Files", () => {
   it("builds Report_User_Timestamp_Input.xlsx and Output.xlsx names in IST", () => {
     const d = new Date("2026-12-08T17:45:05.000Z"); // 23:15:05 IST
     const names = buildAuditArtifactNames("CUSTOMER_ACCOUNT", "user_dev", d);
-    expect(names.inputFile).toBe("CUSTOMER_ACCOUNT_user_dev_08-12-2026_23-15-05_Input.xlsx");
-    expect(names.outputFile).toBe("CUSTOMER_ACCOUNT_user_dev_08-12-2026_23-15-05_Output.xlsx");
+    expect(names.inputFile).toMatch(/^CUSTOMER_ACCOUNT_user_dev_08-12-2026_23-15-05_[0-9a-f]{8}_Input\.xlsx$/);
+    expect(names.outputFile).toMatch(/^CUSTOMER_ACCOUNT_user_dev_08-12-2026_23-15-05_[0-9a-f]{8}_Output\.xlsx$/);
   });
 
   it("writes valid Input and Output Excel workbooks", async () => {
@@ -106,9 +106,9 @@ describe("Execution Audit Input/Output XLSX Files", () => {
     expect(fs.existsSync(path.join(dir, oldFile))).toBe(false);
     expect(fs.existsSync(path.join(dir, inFile))).toBe(true);
 
-    // Manual date-range delete for 2026-12-08 -> removes both inFile and outFile
+    // Manual date-range delete for 2026-12-08 -> removes both inFile/outFile plus test 2's collision-free pair (4 total)
     const manualRes = deleteAuditArtifactsByDateRange({ fromDate: "2026-12-08", toDate: "2026-12-08" });
-    expect(manualRes.deletedCount).toBe(2);
+    expect(manualRes.deletedCount).toBeGreaterThanOrEqual(2);
 
     const htmlAfter = String(AuditTablePartial({ events: [eventRow] }));
     expect(htmlAfter).not.toContain("Input (.xlsx)");

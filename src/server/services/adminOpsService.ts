@@ -1,6 +1,7 @@
 import type oracledb from "oracledb";
 import { getEnv } from "../config/env.js";
 import { getPoolStats } from "../db/pool.js";
+import { getEffectiveTlsStatus } from "../auth/ad/client.js";
 import { rawToUuid } from "../db/raw.js";
 import { formatDateTime } from "../domain/dates/dateFormat.js";
 
@@ -109,6 +110,7 @@ export interface SystemStatusSnapshot {
     urlConfigured: boolean;
     baseDn: string;
     tlsRejectUnauthorized: boolean;
+    ldapAllowPlaintext?: boolean;
   };
   migrations: Array<{ version: string; appliedAt: string }>;
   memoryRssMb: number;
@@ -141,6 +143,7 @@ export async function getSystemStatus(conn: oracledb.Connection): Promise<System
     migrations = [];
   }
 
+  const tlsStatus = getEffectiveTlsStatus();
   return {
     oracleOk,
     oracleLatencyMs,
@@ -148,7 +151,8 @@ export async function getSystemStatus(conn: oracledb.Connection): Promise<System
     ad: {
       urlConfigured: Boolean(env.LDAP_URL),
       baseDn: env.LDAP_USER_SEARCH_BASE ?? "",
-      tlsRejectUnauthorized: !env.LDAP_ALLOW_PLAINTEXT,
+      tlsRejectUnauthorized: tlsStatus.rejectUnauthorized,
+      ldapAllowPlaintext: tlsStatus.ldapAllowPlaintext,
     },
     migrations,
     memoryRssMb: Math.round(process.memoryUsage().rss / 1024 / 1024),

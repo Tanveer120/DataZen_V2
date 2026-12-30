@@ -69,7 +69,11 @@ export function ExecutionHistoryView(props: {
                     <td class="py-2 pr-4">
                       <Badge tone={statusTone(ex.status)}>{esc(ex.status)}</Badge>
                       {ex.errorMessage ? (
-                        <div class="text-xs text-[var(--err-600)] mt-0.5">{esc(ex.errorMessage)}</div>
+                        <div class="text-xs text-[var(--err-600)] mt-0.5">
+                          {esc(/\b(?:ORA|NJS|PLS)-\d{4,5}\b|COMPILER_ASSERTION_FAILED/i.test(ex.errorMessage)
+                            ? "Report execution failed."
+                            : ex.errorMessage)}
+                        </div>
                       ) : null}
                     </td>
                     <td class="py-2 pr-4 text-right font-mono text-xs">

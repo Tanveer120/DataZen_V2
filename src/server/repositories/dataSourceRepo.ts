@@ -37,6 +37,25 @@ export function mapOracleType(oracleType: string): DataxDataType {
   return "TEXT";
 }
 
+export async function listActiveSourceKeys(
+  conn: oracledb.Connection
+): Promise<{ qualified: Set<string>; names: Set<string> }> {
+  const res = await conn.execute<{ ORACLE_OWNER: string; ORACLE_NAME: string }>(
+    `SELECT ORACLE_OWNER, ORACLE_NAME FROM DZ_DATA_SOURCES WHERE IS_ACTIVE = 'Y'`
+  );
+  const qualified = new Set<string>();
+  const names = new Set<string>();
+  for (const r of res.rows ?? []) {
+    const owner = String(r.ORACLE_OWNER ?? "").trim().toUpperCase();
+    const name = String(r.ORACLE_NAME ?? "").trim().toUpperCase();
+    if (owner && name) {
+      qualified.add(`${owner}.${name}`);
+      names.add(name);
+    }
+  }
+  return { qualified, names };
+}
+
 export async function listRegistered(conn: oracledb.Connection): Promise<DataSourceRow[]> {
   const res = await conn.execute<{
     SOURCE_ID: Buffer;
@@ -85,21 +104,62 @@ export async function findById(conn: oracledb.Connection, sourceId: string): Pro
   };
 }
 
+export async function findByOwnerAndName(
+  conn: oracledb.Connection,
+  owner: string,
+  name: string
+): Promise<DataSourceRow | null> {
+  const res = await conn.execute<{
+    SOURCE_ID: Buffer;
+    ORACLE_OWNER: string;
+    ORACLE_NAME: string;
+    OBJECT_TYPE: string;
+    DISPLAY_NAME: string;
+    DESCRIPTION: string | null;
+    IS_ACTIVE: string;
+    LAST_INTROSPECT_AT: Date | null;
+  }>(
+    `SELECT * FROM DZ_DATA_SOURCES
+     WHERE UPPER(ORACLE_OWNER) = UPPER(:1) AND UPPER(ORACLE_NAME) = UPPER(:2)`,
+    [owner, name]
+  );
+  const r = res.rows?.[0];
+  if (!r) return null;
+  return {
+    sourceId: rawToUuid(r.SOURCE_ID),
+    oracleOwner: r.ORACLE_OWNER,
+    oracleName: r.ORACLE_NAME,
+    objectType: r.OBJECT_TYPE,
+    displayName: r.DISPLAY_NAME,
+    description: r.DESCRIPTION,
+    isActive: r.IS_ACTIVE === "Y",
+    lastIntrospectAt: r.LAST_INTROSPECT_AT,
+  };
+}
+
 export async function listAvailableObjects(conn: oracledb.Connection): Promise<AvailableOracleObject[]> {
   const res = await conn.execute<{ OWNER: string; OBJECT_NAME: string; OBJECT_TYPE: string }>(
     `SELECT DISTINCT o.OWNER, o.OBJECT_NAME, o.OBJECT_TYPE
      FROM ALL_OBJECTS o
      WHERE o.OBJECT_TYPE IN ('VIEW', 'TABLE')
-       AND o.OWNER NOT IN ('SYS', 'SYSTEM', 'XDB', 'CTXSYS', 'MDSYS', 'ORDSYS', 'OUTLN', 'DBSNMP', 'APPQOSSYS', 'WMSYS', 'OLAPSYS', 'GSMADMIN_INTERNAL')
+       AND o.OWNER <> USER
+       AND o.OWNER NOT IN ('SYS', 'SYSTEM', 'XDB', 'CTXSYS', 'MDSYS', 'ORDSYS', 'OUTLN', 'DBSNMP', 'APPQOSSYS', 'WMSYS', 'OLAPSYS', 'GSMADMIN_INTERNAL', 'LBACSYS', 'AUDSYS', 'DVSYS', 'OJVMSYS', 'ORDDATA', 'ORDPLUGINS', 'SI_INFORMTN_SCHEMA', 'DIP', 'XS$NULL')
+       AND o.OWNER NOT LIKE 'APEX_%'
+       AND o.OWNER NOT LIKE 'FLOWS_%'
        AND o.OBJECT_NAME NOT LIKE 'DZ_%'
-       AND (
-         o.OWNER = USER
-         OR EXISTS (
-           SELECT 1 FROM ALL_TAB_PRIVS p
-           WHERE p.TABLE_SCHEMA = o.OWNER
-             AND p.TABLE_NAME = o.OBJECT_NAME
-             AND p.PRIVILEGE = 'SELECT'
-         )
+       AND o.OBJECT_NAME NOT LIKE 'DBA_%'
+       AND o.OBJECT_NAME NOT LIKE 'ALL_%'
+       AND o.OBJECT_NAME NOT LIKE 'USER_%'
+       AND o.OBJECT_NAME NOT LIKE 'V$%'
+       AND o.OBJECT_NAME NOT LIKE 'GV$%'
+       AND o.OBJECT_NAME NOT LIKE 'CDB_%'
+       AND o.OBJECT_NAME NOT LIKE 'BIN$%'
+       AND o.OBJECT_NAME NOT LIKE 'X$%'
+       AND EXISTS (
+         SELECT 1 FROM ALL_TAB_PRIVS p
+         WHERE p.TABLE_SCHEMA = o.OWNER
+           AND p.TABLE_NAME = o.OBJECT_NAME
+           AND p.PRIVILEGE = 'SELECT'
        )
        AND NOT EXISTS (
          SELECT 1 FROM DZ_DATA_SOURCES ds

@@ -92,6 +92,8 @@ describe("Phase 11: Audit Trail, Settings & Admin Consoles", () => {
       executionsDeleted: 12,
       auditDeleted: 4,
       loginAttemptsDeleted: 9,
+      sessionsDeleted: 1,
+      downloadTokensDeleted: 1,
     });
     expect(execute).toHaveBeenCalledWith(
       expect.stringContaining("INSERT INTO DZ_AUDIT_EVENTS"),

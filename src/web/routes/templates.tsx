@@ -1,6 +1,6 @@
 import { Router, type Request, type Response } from "express";
 import { withConnection } from "../../server/db/pool.js";
-import { authenticatePage, authorize } from "../../server/middleware/authenticate.js";
+import { authenticatePage, authorize, isDataAdminPermissions } from "../../server/middleware/authenticate.js";
 import { sendHxNotification } from "../../server/middleware/flash.js";
 import {
   deleteTemplate,
@@ -21,7 +21,10 @@ export function createTemplatesRouter(): Router {
 
   router.get("/templates", authenticatePage, authorize("report.run"), async (req: Request, res: Response) => {
     res.setHeader("Cache-Control", "private, no-store");
-    const templates = await withConnection((conn) => listUserTemplates(conn, req.auth!.userId));
+    const isAdmin = isDataAdminPermissions(req.auth?.permissions);
+    const templates = await withConnection((conn) =>
+      listUserTemplates(conn, req.auth!.userId, { isAdmin })
+    );
     res.type("html").send(
       String(
         TemplatesView({
@@ -55,6 +58,7 @@ export function createTemplatesRouter(): Router {
       const templateName = String(body.templateName ?? "");
       const description = typeof body.description === "string" ? body.description : undefined;
 
+      const isAdmin = isDataAdminPermissions(req.auth?.permissions);
       await withConnection((conn) =>
         saveTemplate(conn, {
           reportId,
@@ -65,6 +69,7 @@ export function createTemplatesRouter(): Router {
           filterTree,
           sorts: [],
           parameters,
+          actor: { isAdmin },
         })
       );
 
@@ -91,9 +96,11 @@ export function createTemplatesRouter(): Router {
     authenticatePage,
     authorize("report.run"),
     async (req: Request, res: Response) => {
+      res.setHeader("Cache-Control", "private, no-store");
       const templateId = String(req.params.templateId);
+      const isAdmin = isDataAdminPermissions(req.auth?.permissions);
       const checked = await withConnection((conn) =>
-        checkAndRepairTemplate(conn, templateId, req.auth!.userId)
+        checkAndRepairTemplate(conn, templateId, req.auth!.userId, { isAdmin })
       );
       res.type("html").send(
         String(
@@ -125,7 +132,10 @@ export function createTemplatesRouter(): Router {
     authorize("report.run"),
     async (req: Request, res: Response) => {
       const reportId = String(req.params.reportId);
-      const isFavorited = await withConnection((conn) => toggleFavorite(conn, reportId, req.auth!.userId));
+      const isAdmin = isDataAdminPermissions(req.auth?.permissions);
+      const isFavorited = await withConnection((conn) =>
+        toggleFavorite(conn, reportId, req.auth!.userId, { isAdmin })
+      );
       sendHxNotification(res, {
         type: isFavorited ? "success" : "info",
         title: isFavorited ? "Added to Favorites" : "Removed from Favorites",

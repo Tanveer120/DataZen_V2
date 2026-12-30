@@ -36,9 +36,17 @@ describe("Phase 4 — Data Sources, Versioning, Per-Report RBAC & Library", () =
       IS_HIDDEN: "Y",
     };
 
+    const reportMetaRow = {
+      REPORT_ID: Buffer.from("02020202020202020202020202020202", "hex"),
+      OWNER_USER_ID: Buffer.from("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "hex"),
+      IS_RESTRICTED: "Y",
+      IS_ARCHIVED: "N",
+    };
+
     const fakeConn = {
       execute: vi
         .fn()
+        .mockResolvedValueOnce({ rows: [reportMetaRow] })
         .mockResolvedValueOnce({ rows: [permRow] })
         .mockResolvedValueOnce({ rows: [restrictionRow] }),
     };
@@ -58,7 +66,12 @@ describe("Phase 4 — Data Sources, Versioning, Per-Report RBAC & Library", () =
     expect(allowed).toEqual([{ columnKey: "POLICY_NO" }]);
 
     // Export should be denied when CAN_EXPORT = 'N'
-    const fakeConnExport = { execute: vi.fn().mockResolvedValueOnce({ rows: [permRow] }) };
+    const fakeConnExport = {
+      execute: vi
+        .fn()
+        .mockResolvedValueOnce({ rows: [reportMetaRow] })
+        .mockResolvedValueOnce({ rows: [permRow] }),
+    };
     await expect(
       authorizeReportAccess(
         fakeConnExport as never,
@@ -74,13 +87,26 @@ describe("Phase 4 — Data Sources, Versioning, Per-Report RBAC & Library", () =
     ).rejects.toThrow(/permission to export/i);
   }, 15_000);
 
-  it("allows running when DZ_REPORT_PERMISSIONS has zero rows (fallback to route RBAC)", async () => {
+  it("allows unrestricted (IS_RESTRICTED = 'N') 0-grant reports and fails closed when IS_RESTRICTED = 'Y'", async () => {
     const { authorizeReportAccess } = await import("../../src/server/services/reportLifecycleService.js");
-    const fakeConn = {
-      execute: vi.fn().mockResolvedValueOnce({ rows: [] }).mockResolvedValueOnce({ rows: [] }),
+    const openConn = {
+      execute: vi
+        .fn()
+        .mockResolvedValueOnce({
+          rows: [
+            {
+              REPORT_ID: Buffer.from("02020202020202020202020202020202", "hex"),
+              OWNER_USER_ID: Buffer.from("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "hex"),
+              IS_RESTRICTED: "N",
+              IS_ARCHIVED: "N",
+            },
+          ],
+        })
+        .mockResolvedValueOnce({ rows: [] })
+        .mockResolvedValueOnce({ rows: [] }),
     };
     const allowed = await authorizeReportAccess(
-      fakeConn as never,
+      openConn as never,
       {
         reportId: "02020202-0202-0202-0202-020202020202",
         userId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
@@ -91,6 +117,35 @@ describe("Phase 4 — Data Sources, Versioning, Per-Report RBAC & Library", () =
       [{ columnKey: "POLICY_NO" }]
     );
     expect(allowed).toEqual([{ columnKey: "POLICY_NO" }]);
+
+    const restrictedConn = {
+      execute: vi
+        .fn()
+        .mockResolvedValueOnce({
+          rows: [
+            {
+              REPORT_ID: Buffer.from("02020202020202020202020202020202", "hex"),
+              OWNER_USER_ID: Buffer.from("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "hex"),
+              IS_RESTRICTED: "Y",
+              IS_ARCHIVED: "N",
+            },
+          ],
+        })
+        .mockResolvedValueOnce({ rows: [] }),
+    };
+    await expect(
+      authorizeReportAccess(
+        restrictedConn as never,
+        {
+          reportId: "02020202-0202-0202-0202-020202020202",
+          userId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+          roleIds: [],
+          isAdmin: false,
+          requiredGrant: "canRun",
+        },
+        [{ columnKey: "POLICY_NO" }]
+      )
+    ).rejects.toThrow(/restricted report/i);
   });
 
   it("hides New Report and Manage buttons from standard users in ReportLibraryView", async () => {
@@ -105,6 +160,8 @@ describe("Phase 4 — Data Sources, Versioning, Per-Report RBAC & Library", () =
             reportName: "Policy Report",
             description: null,
             categoryName: "General",
+            ownerUserId: "u-owner",
+            isRestricted: false,
             currentVersionId: "v1",
             currentVersionNumber: 1,
             currentVersionStatus: "PUBLISHED",

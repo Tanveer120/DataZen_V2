@@ -1,14 +1,17 @@
 import jwt from "jsonwebtoken";
+import { z } from "zod";
 import { getEnv } from "../config/env.js";
 
-export interface AccessTokenClaims {
-  sub: string;
-  sid: string;
-  ep: number;
-  sam: string;
-  name: string;
-  perm: string[];
-}
+const accessTokenClaimsSchema = z.object({
+  sub: z.string().min(1).max(128),
+  sid: z.string().min(1).max(128),
+  ep: z.number().int().nonnegative(),
+  sam: z.string().min(1).max(256),
+  name: z.string().max(256),
+  perm: z.array(z.string().min(1).max(128)),
+});
+
+export type AccessTokenClaims = z.infer<typeof accessTokenClaimsSchema>;
 
 export function signAccessToken(claims: AccessTokenClaims): string {
   const env = getEnv();
@@ -23,11 +26,13 @@ export function signAccessToken(claims: AccessTokenClaims): string {
 export function verifyAccessToken(token: string): AccessTokenClaims | null {
   try {
     const env = getEnv();
-    return jwt.verify(token, env.SESSION_SECRET, {
+    const raw = jwt.verify(token, env.SESSION_SECRET, {
       algorithms: ["HS256"],
       issuer: "datazen",
       audience: "datazen-web",
-    }) as AccessTokenClaims;
+    });
+    const parsed = accessTokenClaimsSchema.safeParse(raw);
+    return parsed.success ? parsed.data : null;
   } catch {
     return null;
   }

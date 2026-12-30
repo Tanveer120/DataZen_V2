@@ -1,0 +1,26 @@
+{
+  "users": [
+    {
+      "username": "dev_admin",
+      "passwordHash": "<generate with: node -e \"console.log(require('crypto').scryptSync('<password>', 'salt', 64).toString('hex'))\">",
+      "displayName": "Dev System Admin",
+      "email": "dev_admin@dev.local",
+      "department": "Platform Engineering",
+      "title": "System Administrator",
+      "objectGuid": "10000000-0000-0000-0000-000000000001",
+      "objectSid": "S-1-5-21-999999-1001",
+      "roles": ["SYS_ADMIN"]
+    },
+    {
+      "username": "dev_user",
+      "passwordHash": "",
+      "displayName": "Dev Standard User",
+      "email": "dev_user@dev.local",
+      "department": "Operations",
+      "title": "Standard User",
+      "objectGuid": "10000000-0000-0000-0000-000000000002",
+      "objectSid": "S-1-5-21-999999-1002",
+      "roles": ["USER"]
+    }
+  ]
+}

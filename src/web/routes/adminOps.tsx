@@ -1,14 +1,13 @@
-import fs from "node:fs";
 import path from "node:path";
 import { Router, type Request, type Response } from "express";
 import { withConnection } from "../../server/db/pool.js";
 import { authenticatePage, authorize } from "../../server/middleware/authenticate.js";
 import { setFlashNotification } from "../../server/middleware/flash.js";
-import { notFoundError } from "../../server/domain/errors/AppError.js";
+import { notFoundError, validationError } from "../../server/domain/errors/AppError.js";
 import {
-  getAuditArtifactsDir,
+  resolveSafeAuditArtifactPath,
   deleteAuditArtifactsByDateRange,
-  cleanupExpiredAuditArtifacts,
+  cleanupExpiredAuditArtifactsAsync,
 } from "../../server/services/executionAuditFiles.js";
 import {
   listSettings,
@@ -77,23 +76,33 @@ export function createAdminOpsRouter(): Router {
   });
 
   router.get("/admin/audit/artifacts/:filename", (req: Request, res: Response) => {
-    const rawName = path.basename(String(req.params.filename ?? ""));
-    if (!rawName || !rawName.endsWith(".xlsx")) {
+    const rawName = String(req.params.filename ?? "");
+    const resolved = resolveSafeAuditArtifactPath(rawName);
+    if (!resolved) {
       throw notFoundError("Audit artifact not found");
     }
-    const dir = getAuditArtifactsDir();
-    const resolved = path.resolve(dir, rawName);
-    if (!resolved.startsWith(dir + path.sep) || !fs.existsSync(resolved)) {
-      throw notFoundError("Audit artifact not found");
-    }
+    const safeDownloadName = path.basename(resolved).replace(/[^A-Za-z0-9._-]/g, "_");
+    void recordAuditEvent({
+      eventCategory: "ADMIN",
+      eventType: "DATA_SOURCE_BROWSED",
+      actorUserId: req.auth?.userId ?? null,
+      actorUsername: req.auth?.username ?? null,
+      targetType: "AUDIT_ARTIFACT",
+      targetLabel: safeDownloadName,
+      detail: { action: "artifact_download" },
+      requestId: req.id ? String(req.id) : null,
+      ipAddress: req.ip ?? null,
+    });
     res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
-    res.setHeader("Content-Disposition", `attachment; filename="${rawName}"`);
+    res.setHeader("Content-Disposition", `attachment; filename="${safeDownloadName}"`);
     res.setHeader("Cache-Control", "no-store");
     res.sendFile(resolved);
   });
 
   router.post("/admin/audit/artifacts/delete-by-date", async (req: Request, res: Response) => {
-    const { fromDate = "", toDate = "" } = req.body as { fromDate?: string; toDate?: string };
+    const body = req.body as { fromDate?: unknown; toDate?: unknown };
+    const fromDate = typeof body.fromDate === "string" ? body.fromDate : "";
+    const toDate = typeof body.toDate === "string" ? body.toDate : "";
     const { deletedCount } = deleteAuditArtifactsByDateRange({ fromDate, toDate });
     await recordAuditEvent({
       eventCategory: "ADMIN",
@@ -116,11 +125,14 @@ export function createAdminOpsRouter(): Router {
 
   router.post("/admin/audit/artifacts/retention", async (req: Request, res: Response) => {
     const retentionDays = String((req.body as { retentionDays?: string }).retentionDays ?? "30").trim();
+    if (!/^\d+$/.test(retentionDays)) {
+      throw validationError("Retention days must be a non-negative integer (0 to disable, or 1..3650 days).");
+    }
     await withConnection((conn) =>
       updateSetting(conn, "AUDIT_ARTIFACT_RETENTION_DAYS", retentionDays, req.auth!.username)
     );
-    const numDays = Number(retentionDays);
-    const expiredDeleted = Number.isFinite(numDays) && numDays > 0 ? cleanupExpiredAuditArtifacts(numDays) : 0;
+    const numDays = Number.parseInt(retentionDays, 10);
+    const expiredDeleted = Number.isSafeInteger(numDays) && numDays > 0 ? await cleanupExpiredAuditArtifactsAsync(numDays) : 0;
     await recordAuditEvent({
       eventCategory: "ADMIN",
       eventType: "ADMIN_SETTING_UPDATED",

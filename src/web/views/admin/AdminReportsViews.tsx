@@ -185,6 +185,7 @@ export function AdminReportDetailView(props: {
   permissions: ReportPermissionEntry[];
   allowedExports?: ExportFormat[];
   allowedVisualizations?: VisualizationType[];
+  isRestricted?: boolean;
   roles?: RoleSummary[];
   users?: AdminUserRow[];
   csrfToken?: string;
@@ -194,6 +195,7 @@ export function AdminReportDetailView(props: {
   const users = props.users ?? [];
   const allowedExports = props.allowedExports ?? ["xlsx"];
   const allowedVisualizations = props.allowedVisualizations ?? [];
+  const isRestricted = props.isRestricted !== false;
   const roleNameMap = new Map(roles.map((r) => [r.roleId, `${r.roleCode} (${r.roleName})`]));
   const userNameMap = new Map(users.map((u) => [u.userId, `${u.displayName} (${u.samAccountName})`]));
   const hasActiveDraft = props.versions.some((v) => v.status === "DRAFT" || v.status === "TESTING");
@@ -303,16 +305,25 @@ export function AdminReportDetailView(props: {
                 </div>
               </div>
             </div>
+            <div class="p-3 rounded-lg border border-[var(--border)] bg-[var(--accent-050)]/30">
+              <label class="flex items-center gap-2 font-semibold text-[var(--ink-800)]">
+                <input type="checkbox" name="isRestricted" value="Y" checked={isRestricted} />
+                Restrict visibility &amp; execution to explicit role/user grants (fail closed)
+              </label>
+              <p class="text-[11px] text-[var(--ink-500)] mt-1">
+                Recommended. When enabled, only the report owner, data admins, and explicitly granted roles/users below can see or run this report.
+              </p>
+            </div>
             <button type="submit" class="px-3 py-1.5 rounded-lg dz-btn-primary font-semibold">
-              Save Export &amp; Visualization Settings
+              Save Export &amp; Access Settings
             </button>
           </form>
         </SurfacePanel>
 
         <SurfacePanel title="Role & User Visibility (Per-Report Access Grants)">
           <p class="text-xs text-[var(--ink-500)] mb-4">
-            When no grants are configured, all users with global <span class="font-mono">report.run</span> can see and run this report.
-            Once one or more roles or users are added below, <strong>only</strong> those selected roles/users can see and run it.
+            Restricted reports deny access unless at least one matching role or user grant is present (or the user is the owner / has <span class="font-mono">report.access.all</span>).
+            Unrestricted reports with zero grants allow all users with global <span class="font-mono">report.run</span>.
           </p>
 
           <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">

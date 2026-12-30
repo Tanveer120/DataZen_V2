@@ -7,6 +7,7 @@ import { DashboardView } from "../../src/web/views/DashboardView.js";
 import { createBrowseRouter } from "../../src/web/routes/browse.js";
 import { signAccessToken } from "../../src/server/auth/jwt.js";
 import { COOKIE_AT } from "../../src/server/auth/cookies.js";
+import { setCachedSession, clearAllSessionCache } from "../../src/server/auth/permissions.js";
 
 describe("Normal User Access Scope", () => {
   it("hides Administration and Browse Data and keeps only one Dashboard link for normal users", () => {
@@ -79,6 +80,14 @@ describe("Normal User Access Scope", () => {
       name: "Dev Standard User",
       perm: ["report.run"],
     });
+    setCachedSession("22222222-2222-4222-8222-222222222222", {
+      appEnabled: true,
+      directoryDisabled: false,
+      revoked: false,
+      expiresAtMs: Date.now() + 60_000,
+      permissionEpoch: 1,
+      permissions: ["report.run"],
+    });
 
     const server = http.createServer(app);
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -89,6 +98,7 @@ describe("Normal User Access Scope", () => {
       });
       expect(res.status).toBe(403);
     } finally {
+      clearAllSessionCache();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });

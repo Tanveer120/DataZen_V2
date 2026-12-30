@@ -28,6 +28,14 @@ export interface RoleSummary {
   permissionCodes: string[];
 }
 
+export interface RoleDetailWithPerms {
+  roleId: string;
+  roleCode: string;
+  isSystem: boolean;
+  isActive: boolean;
+  permissionCodes: string[];
+}
+
 export interface PermissionDef {
   permissionId: string;
   permissionCode: string;
@@ -53,6 +61,14 @@ export interface UserOverrideRow {
   reason: string | null;
 }
 
+export interface ScopedOverrideDetail {
+  overrideId: string;
+  userId: string;
+  roleId: string;
+  roleCode: string;
+  effect: "GRANT" | "DENY";
+}
+
 export interface LoginAttemptRow {
   attemptId: string;
   samAccountName: string;
@@ -66,8 +82,9 @@ export async function listUsers(conn: oracledb.Connection, search?: string): Pro
   const binds: unknown[] = [];
   let where = "";
   if (search && search.trim()) {
-    where = `WHERE UPPER(SAM_ACCOUNT_NAME) LIKE '%' || UPPER(:1) || '%' OR UPPER(DISPLAY_NAME) LIKE '%' || UPPER(:2) || '%'`;
-    binds.push(search.trim(), search.trim());
+    const escaped = search.trim().toUpperCase().replace(/[\\%_]/g, "\\$&");
+    where = `WHERE UPPER(SAM_ACCOUNT_NAME) LIKE '%' || :1 || '%' ESCAPE '\\' OR UPPER(DISPLAY_NAME) LIKE '%' || :2 || '%' ESCAPE '\\'`;
+    binds.push(escaped, escaped);
   }
   const res = await conn.execute<{
     USER_ID: Buffer;
@@ -141,15 +158,166 @@ export async function getUserDetail(conn: oracledb.Connection, userId: string): 
   };
 }
 
-export async function countEnabledSysAdmins(conn: oracledb.Connection): Promise<number> {
+export async function getUserBasicInfo(
+  conn: oracledb.Connection,
+  userId: string
+): Promise<{ userId: string; samAccountName: string; appEnabled: boolean } | null> {
+  const res = await conn.execute<{ USER_ID: Buffer; SAM_ACCOUNT_NAME: string; APP_ENABLED: string }>(
+    `SELECT USER_ID, SAM_ACCOUNT_NAME, APP_ENABLED FROM DZ_USERS WHERE USER_ID = :1`,
+    [uuidToRaw(userId)]
+  );
+  const r = res.rows?.[0];
+  if (!r) return null;
+  return {
+    userId: rawToUuid(r.USER_ID),
+    samAccountName: r.SAM_ACCOUNT_NAME,
+    appEnabled: r.APP_ENABLED === "Y",
+  };
+}
+
+export async function lockAdminRolesForUpdate(conn: oracledb.Connection): Promise<void> {
+  await conn.execute(`SELECT ROLE_ID FROM DZ_ROLES WHERE IS_ACTIVE = 'Y' FOR UPDATE`);
+}
+
+export async function isUserEffectiveAdmin(conn: oracledb.Connection, userId: string): Promise<boolean> {
+  const uRaw = uuidToRaw(userId);
+  const res = await conn.execute<{ CNT: number }>(
+    `SELECT COUNT(*) AS CNT
+     FROM DZ_USERS u
+     WHERE u.USER_ID = :1
+       AND u.APP_ENABLED = 'Y'
+       AND (u.DIRECTORY_DISABLED IS NULL OR u.DIRECTORY_DISABLED = 'N')
+       AND EXISTS (
+         SELECT 1
+         FROM DZ_ROLES r
+         JOIN DZ_ROLE_PERMISSIONS rp ON rp.ROLE_ID = r.ROLE_ID
+         JOIN DZ_PERMISSIONS p ON p.PERMISSION_ID = rp.PERMISSION_ID AND p.PERMISSION_CODE = 'role.manage'
+         WHERE r.IS_ACTIVE = 'Y'
+           AND NOT EXISTS (
+             SELECT 1 FROM DZ_USER_ROLE_OVERRIDES deny_o
+             WHERE deny_o.USER_ID = u.USER_ID AND deny_o.ROLE_ID = r.ROLE_ID AND deny_o.EFFECT = 'DENY'
+           )
+           AND (
+             EXISTS (
+               SELECT 1 FROM DZ_USER_ROLE_OVERRIDES grant_o
+               WHERE grant_o.USER_ID = u.USER_ID AND grant_o.ROLE_ID = r.ROLE_ID AND grant_o.EFFECT = 'GRANT'
+             )
+             OR EXISTS (
+               SELECT 1 FROM DZ_AD_GROUP_ROLE_MAPPINGS m
+               JOIN (
+                 SELECT USER_ID, AD_GROUPS_JSON
+                 FROM DZ_USER_SESSIONS s1
+                 WHERE s1.USER_ID = u.USER_ID
+                   AND s1.REVOKED_AT IS NULL
+                   AND s1.EXPIRES_AT > SYSTIMESTAMP
+                 ORDER BY s1.CREATED_AT DESC
+                 FETCH FIRST 1 ROWS ONLY
+               ) ls ON ls.USER_ID = u.USER_ID
+               WHERE m.ROLE_ID = r.ROLE_ID
+                 AND m.IS_ACTIVE = 'Y'
+                 AND DBMS_LOB.INSTR(ls.AD_GROUPS_JSON, '"' || m.AD_GROUP_SID || '"') > 0
+             )
+           )
+       )`,
+    [uRaw]
+  );
+  return (res.rows?.[0]?.CNT ?? 0) > 0;
+}
+
+/**
+ * Count distinct enabled non-directory-disabled users who effectively hold `role.manage`
+ * via active AD group mappings or GRANT overrides (excluding DENY overrides),
+ * optionally excluding a target user, override, AD mapping, or role change being simulated.
+ */
+export async function countRemainingEffectiveAdmins(
+  conn: oracledb.Connection,
+  opts: {
+    excludeUserId?: string;
+    excludeOverrideId?: string;
+    denyUserRole?: { userId: string; roleId: string };
+    excludeMappingId?: string;
+    excludeRoleId?: string;
+  } = {}
+): Promise<number> {
+  const binds: unknown[] = [];
+  let userFilter = "";
+  if (opts.excludeUserId) {
+    binds.push(uuidToRaw(opts.excludeUserId));
+    userFilter = ` AND u.USER_ID != :${binds.length}`;
+  }
+
+  let roleFilter = "";
+  if (opts.excludeRoleId) {
+    binds.push(uuidToRaw(opts.excludeRoleId));
+    roleFilter = ` AND r.ROLE_ID != :${binds.length}`;
+  }
+
+  let extraDenyFilter = "";
+  if (opts.denyUserRole) {
+    binds.push(uuidToRaw(opts.denyUserRole.userId), uuidToRaw(opts.denyUserRole.roleId));
+    extraDenyFilter = ` AND NOT (u.USER_ID = :${binds.length - 1} AND r.ROLE_ID = :${binds.length})`;
+  }
+
+  let grantFilter = "";
+  if (opts.excludeOverrideId) {
+    binds.push(uuidToRaw(opts.excludeOverrideId));
+    grantFilter = ` AND grant_o.OVERRIDE_ID != :${binds.length}`;
+  }
+
+  let mappingFilter = "";
+  if (opts.excludeMappingId) {
+    binds.push(uuidToRaw(opts.excludeMappingId));
+    mappingFilter = ` AND m.MAPPING_ID != :${binds.length}`;
+  }
+
   const res = await conn.execute<{ CNT: number }>(
     `SELECT COUNT(DISTINCT u.USER_ID) AS CNT
      FROM DZ_USERS u
-     JOIN DZ_USER_SESSIONS s ON s.USER_ID = u.USER_ID AND s.REVOKED_AT IS NULL AND s.EXPIRES_AT > SYSTIMESTAMP
      WHERE u.APP_ENABLED = 'Y'
-       AND DBMS_LOB.INSTR(s.PERMISSIONS_JSON, '"role.manage"') > 0`
+       AND (u.DIRECTORY_DISABLED IS NULL OR u.DIRECTORY_DISABLED = 'N')${userFilter}
+       AND EXISTS (
+         SELECT 1
+         FROM DZ_ROLES r
+         JOIN DZ_ROLE_PERMISSIONS rp ON rp.ROLE_ID = r.ROLE_ID
+         JOIN DZ_PERMISSIONS p ON p.PERMISSION_ID = rp.PERMISSION_ID AND p.PERMISSION_CODE = 'role.manage'
+         WHERE r.IS_ACTIVE = 'Y'${roleFilter}${extraDenyFilter}
+           AND NOT EXISTS (
+             SELECT 1 FROM DZ_USER_ROLE_OVERRIDES deny_o
+             WHERE deny_o.USER_ID = u.USER_ID AND deny_o.ROLE_ID = r.ROLE_ID AND deny_o.EFFECT = 'DENY'
+           )
+           AND (
+             EXISTS (
+               SELECT 1 FROM DZ_USER_ROLE_OVERRIDES grant_o
+               WHERE grant_o.USER_ID = u.USER_ID AND grant_o.ROLE_ID = r.ROLE_ID AND grant_o.EFFECT = 'GRANT'${grantFilter}
+             )
+             OR EXISTS (
+               SELECT 1 FROM DZ_AD_GROUP_ROLE_MAPPINGS m
+               JOIN (
+                 SELECT s1.USER_ID, s1.AD_GROUPS_JSON
+                 FROM DZ_USER_SESSIONS s1
+                 WHERE s1.REVOKED_AT IS NULL
+                   AND s1.EXPIRES_AT > SYSTIMESTAMP
+                   AND s1.CREATED_AT = (
+                     SELECT MAX(s2.CREATED_AT)
+                     FROM DZ_USER_SESSIONS s2
+                     WHERE s2.USER_ID = s1.USER_ID
+                       AND s2.REVOKED_AT IS NULL
+                       AND s2.EXPIRES_AT > SYSTIMESTAMP
+                   )
+               ) ls ON ls.USER_ID = u.USER_ID
+               WHERE m.ROLE_ID = r.ROLE_ID
+                 AND m.IS_ACTIVE = 'Y'${mappingFilter}
+                 AND DBMS_LOB.INSTR(ls.AD_GROUPS_JSON, '"' || m.AD_GROUP_SID || '"') > 0
+             )
+           )
+       )`,
+    binds
   );
   return res.rows?.[0]?.CNT ?? 0;
+}
+
+export async function countEnabledSysAdmins(conn: oracledb.Connection): Promise<number> {
+  return countRemainingEffectiveAdmins(conn);
 }
 
 export async function setUserEnabled(
@@ -163,6 +331,55 @@ export async function setUserEnabled(
     `UPDATE DZ_USERS SET APP_ENABLED = :1, APP_DISABLED_REASON = :2, UPDATED_AT = SYSTIMESTAMP WHERE USER_ID = :3`,
     [enabled ? "Y" : "N", enabled ? null : reason ?? "Disabled by administrator", rawId]
   );
+}
+
+export async function getRoleWithPermissions(
+  conn: oracledb.Connection,
+  roleId: string
+): Promise<RoleDetailWithPerms | null> {
+  const res = await conn.execute<{
+    ROLE_ID?: Buffer;
+    ROLE_CODE: string;
+    IS_SYSTEM?: string;
+    IS_ACTIVE?: string;
+    PERMISSION_CODE?: string | null;
+  }>(
+    `SELECT r.ROLE_ID, r.ROLE_CODE, r.IS_SYSTEM, r.IS_ACTIVE, p.PERMISSION_CODE
+     FROM DZ_ROLES r
+     LEFT JOIN DZ_ROLE_PERMISSIONS rp ON rp.ROLE_ID = r.ROLE_ID
+     LEFT JOIN DZ_PERMISSIONS p ON p.PERMISSION_ID = rp.PERMISSION_ID
+     WHERE r.ROLE_ID = :1`,
+    [uuidToRaw(roleId)]
+  );
+  const rows = res.rows ?? [];
+  if (rows.length === 0) return null;
+  const first = rows[0]!;
+  const permissionCodes: string[] = [];
+  for (const row of rows) {
+    if (row.PERMISSION_CODE) permissionCodes.push(row.PERMISSION_CODE);
+  }
+  return {
+    roleId: first.ROLE_ID ? rawToUuid(first.ROLE_ID) : roleId,
+    roleCode: first.ROLE_CODE,
+    isSystem: first.IS_SYSTEM === "Y",
+    isActive: first.IS_ACTIVE !== "N",
+    permissionCodes,
+  };
+}
+
+export async function findUnknownPermissionCodes(
+  conn: oracledb.Connection,
+  permissionCodes: string[]
+): Promise<string[]> {
+  if (permissionCodes.length === 0) return [];
+  const unique = [...new Set(permissionCodes)];
+  const placeholders = unique.map((_, i) => `:${i + 1}`).join(",");
+  const res = await conn.execute<{ PERMISSION_CODE: string }>(
+    `SELECT PERMISSION_CODE FROM DZ_PERMISSIONS WHERE PERMISSION_CODE IN (${placeholders})`,
+    unique
+  );
+  const known = new Set((res.rows ?? []).map((r) => r.PERMISSION_CODE));
+  return unique.filter((c) => !known.has(c));
 }
 
 export async function listRolesAndPermissions(
@@ -226,11 +443,18 @@ export async function createRole(
     throw new Error(`Role code "${input.roleCode}" already exists.`);
   }
   const { uuid, raw } = newUuidRaw();
-  await conn.execute(
-    `INSERT INTO DZ_ROLES (ROLE_ID, ROLE_CODE, ROLE_NAME, DESCRIPTION, IS_SYSTEM, IS_ACTIVE)
-     VALUES (:1, :2, :3, :4, 'N', 'Y')`,
-    [raw, input.roleCode.toUpperCase(), input.roleName, input.description ?? null]
-  );
+  try {
+    await conn.execute(
+      `INSERT INTO DZ_ROLES (ROLE_ID, ROLE_CODE, ROLE_NAME, DESCRIPTION, IS_SYSTEM, IS_ACTIVE)
+       VALUES (:1, :2, :3, :4, 'N', 'Y')`,
+      [raw, input.roleCode.toUpperCase(), input.roleName, input.description ?? null]
+    );
+  } catch (err) {
+    if ((err as { errorNum?: number })?.errorNum === 1) {
+      throw new Error(`Role code "${input.roleCode}" already exists.`);
+    }
+    throw err;
+  }
   return uuid;
 }
 
@@ -275,6 +499,38 @@ export async function listGroupMappings(conn: oracledb.Connection): Promise<AdGr
     roleCode: r.ROLE_CODE,
     isActive: r.IS_ACTIVE === "Y",
   }));
+}
+
+export async function getGroupMappingById(
+  conn: oracledb.Connection,
+  mappingId: string
+): Promise<AdGroupMappingRow | null> {
+  const res = await conn.execute<{
+    MAPPING_ID: Buffer;
+    AD_GROUP_SID: string;
+    AD_GROUP_DN: string | null;
+    AD_GROUP_NAME: string;
+    ROLE_ID: Buffer;
+    ROLE_CODE: string;
+    IS_ACTIVE: string;
+  }>(
+    `SELECT m.MAPPING_ID, m.AD_GROUP_SID, m.AD_GROUP_DN, m.AD_GROUP_NAME, m.ROLE_ID, r.ROLE_CODE, m.IS_ACTIVE
+     FROM DZ_AD_GROUP_ROLE_MAPPINGS m
+     JOIN DZ_ROLES r ON r.ROLE_ID = m.ROLE_ID
+     WHERE m.MAPPING_ID = :1`,
+    [uuidToRaw(mappingId)]
+  );
+  const r = res.rows?.[0];
+  if (!r) return null;
+  return {
+    mappingId: rawToUuid(r.MAPPING_ID),
+    adGroupSid: r.AD_GROUP_SID,
+    adGroupDn: r.AD_GROUP_DN,
+    adGroupName: r.AD_GROUP_NAME,
+    roleId: rawToUuid(r.ROLE_ID),
+    roleCode: r.ROLE_CODE,
+    isActive: r.IS_ACTIVE === "Y",
+  };
 }
 
 export async function upsertGroupMapping(
@@ -338,6 +594,35 @@ export async function listUserOverrides(conn: oracledb.Connection, userId: strin
   }));
 }
 
+export async function getOverrideByIdScoped(
+  conn: oracledb.Connection,
+  overrideId: string,
+  userId: string
+): Promise<ScopedOverrideDetail | null> {
+  const res = await conn.execute<{
+    OVERRIDE_ID: Buffer;
+    USER_ID: Buffer;
+    ROLE_ID: Buffer;
+    ROLE_CODE: string;
+    EFFECT: "GRANT" | "DENY";
+  }>(
+    `SELECT uo.OVERRIDE_ID, uo.USER_ID, uo.ROLE_ID, r.ROLE_CODE, uo.EFFECT
+     FROM DZ_USER_ROLE_OVERRIDES uo
+     JOIN DZ_ROLES r ON r.ROLE_ID = uo.ROLE_ID
+     WHERE uo.OVERRIDE_ID = :1 AND uo.USER_ID = :2`,
+    [uuidToRaw(overrideId), uuidToRaw(userId)]
+  );
+  const r = res.rows?.[0];
+  if (!r) return null;
+  return {
+    overrideId: rawToUuid(r.OVERRIDE_ID),
+    userId: rawToUuid(r.USER_ID),
+    roleId: rawToUuid(r.ROLE_ID),
+    roleCode: r.ROLE_CODE,
+    effect: r.EFFECT,
+  };
+}
+
 export async function upsertUserOverride(
   conn: oracledb.Connection,
   input: { userId: string; roleId: string; effect: "GRANT" | "DENY"; reason?: string; actorId: string }
@@ -357,8 +642,16 @@ export async function upsertUserOverride(
   );
 }
 
-export async function deleteUserOverride(conn: oracledb.Connection, overrideId: string): Promise<void> {
-  await conn.execute(`DELETE FROM DZ_USER_ROLE_OVERRIDES WHERE OVERRIDE_ID = :1`, [uuidToRaw(overrideId)]);
+export async function deleteUserOverride(
+  conn: oracledb.Connection,
+  overrideId: string,
+  userId: string
+): Promise<boolean> {
+  const res = await conn.execute(
+    `DELETE FROM DZ_USER_ROLE_OVERRIDES WHERE OVERRIDE_ID = :1 AND USER_ID = :2`,
+    [uuidToRaw(overrideId), uuidToRaw(userId)]
+  );
+  return (res.rowsAffected ?? 0) === 1;
 }
 
 export async function listLoginAttempts(conn: oracledb.Connection, limit = 100): Promise<LoginAttemptRow[]> {

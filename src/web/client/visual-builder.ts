@@ -445,7 +445,7 @@ function initVisualBuilder(): void {
           const ops =
             col.dataxDataType === "NUMBER" || col.dataxDataType === "DATE"
               ? ["EQ", "NEQ", "GT", "GTE", "LT", "LTE", "BETWEEN", "IN", "NOT_IN"]
-              : ["EQ", "NEQ", "CONTAINS", "STARTS_WITH", "IN", "NOT_IN"];
+              : ["EQ", "NEQ", "LIKE", "STARTS_WITH", "IN", "NOT_IN"];
           def.filterFields.push({
             fieldKey: col.columnKey,
             tableAlias: col.tableAlias,
